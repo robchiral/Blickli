@@ -62,6 +62,13 @@ fn button_spec(id: &str) -> Option<ButtonSpec> {
             selector: Some(sel!(compressImage:)),
             shortcut: Some(Action::CompressImage),
         },
+        "deduplicate" => ButtonSpec {
+            label: "Duplicates",
+            base_tip: "Find duplicate images",
+            symbols: &["square.on.square", "doc.on.doc"],
+            selector: Some(sel!(findDuplicates:)),
+            shortcut: Some(Action::FindDuplicates),
+        },
         "move" => ButtonSpec {
             label: "Move To",
             base_tip: "Move to folder",
@@ -174,6 +181,7 @@ fn identifiers() -> Retained<NSArray<NSString>> {
         "crop",
         "upscale",
         "compress",
+        "deduplicate",
         "move",
         "moveAgain",
         "trash",
@@ -328,7 +336,7 @@ impl BrowseToolbar {
         // Keep Slideshow and Filter visible longest in narrow windows.
         let priority = if id == "slideshow" {
             NSToolbarItemVisibilityPriorityHigh
-        } else if id == "info" {
+        } else if id == "info" || id == "deduplicate" {
             NSToolbarItemVisibilityPriorityLow
         } else {
             NSToolbarItemVisibilityPriorityStandard

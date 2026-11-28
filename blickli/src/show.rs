@@ -85,7 +85,7 @@ impl AppDelegate {
         self.start_slideshow_files(files, start, keep_first);
     }
 
-    fn start_slideshow_files(&self, files: Vec<PathBuf>, index: usize, keep_first: bool) {
+    pub(crate) fn start_slideshow_files(&self, files: Vec<PathBuf>, index: usize, keep_first: bool) {
         let mtm = self.mtm();
         if files.is_empty() {
             return;

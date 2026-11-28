@@ -95,10 +95,12 @@ pub enum Action {
     UpscaleImage,
     CompressImage,
     CompressFolder,
+    FindDuplicates,
     // Slideshow Menu
     StartSlideshow,
     ToggleLoop,
     ToggleShuffle,
+    Reshuffle,
     ToggleControls,
     // Slideshow Keys
     SlideNext,
@@ -122,7 +124,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 54] = [
         Action::OpenFolder,
         Action::RevealInFinder,
         Action::GetInfo,
@@ -153,9 +155,11 @@ impl Action {
         Action::UpscaleImage,
         Action::CompressImage,
         Action::CompressFolder,
+        Action::FindDuplicates,
         Action::StartSlideshow,
         Action::ToggleLoop,
         Action::ToggleShuffle,
+        Action::Reshuffle,
         Action::ToggleControls,
         Action::SlideNext,
         Action::SlidePrev,
@@ -209,9 +213,11 @@ impl Action {
             Action::UpscaleImage => "upscale_image",
             Action::CompressImage => "compress_image",
             Action::CompressFolder => "compress_folder",
+            Action::FindDuplicates => "find_duplicates",
             Action::StartSlideshow => "start_slideshow",
             Action::ToggleLoop => "toggle_loop",
             Action::ToggleShuffle => "toggle_shuffle",
+            Action::Reshuffle => "reshuffle",
             Action::ToggleControls => "toggle_controls",
             Action::SlideNext => "slide_next",
             Action::SlidePrev => "slide_prev",
@@ -270,9 +276,11 @@ impl Action {
             Action::UpscaleImage => "Upscale…",
             Action::CompressImage => "Compress…",
             Action::CompressFolder => "Compress Folder…",
+            Action::FindDuplicates => "Find Duplicates…",
             Action::StartSlideshow => "Start Slideshow",
             Action::ToggleLoop => "Loop",
             Action::ToggleShuffle => "Shuffle",
+            Action::Reshuffle => "Reshuffle",
             Action::ToggleControls => "Show Controls",
             Action::SlideNext => "Next Slide",
             Action::SlidePrev => "Previous Slide",
@@ -326,10 +334,12 @@ impl Action {
             | Action::CropImage
             | Action::UpscaleImage
             | Action::CompressImage
-            | Action::CompressFolder => Section::Image,
+            | Action::CompressFolder
+            | Action::FindDuplicates => Section::Image,
             Action::StartSlideshow
             | Action::ToggleLoop
             | Action::ToggleShuffle
+            | Action::Reshuffle
             | Action::ToggleControls => Section::SlideshowMenu,
             Action::SlideNext
             | Action::SlidePrev
@@ -392,9 +402,11 @@ impl Action {
             Action::UpscaleImage => k("u", MOD_CMD),
             Action::CompressImage => k("k", MOD_CMD | MOD_SHIFT),
             Action::CompressFolder => None,
+            Action::FindDuplicates => k("d", MOD_CMD | MOD_SHIFT),
             Action::StartSlideshow => k("y", MOD_CMD),
             Action::ToggleLoop => k("l", MOD_CMD),
             Action::ToggleShuffle => k("r", MOD_CMD | MOD_OPT),
+            Action::Reshuffle => None,
             Action::ToggleControls => None,
             Action::SlideNext => k("l", 0),
             Action::SlidePrev => k("j", 0),

@@ -1,6 +1,7 @@
 //! Slideshow playlist state supporting stepping, looping, and shuffle.
 
 use rand::seq::SliceRandom;
+use rand::RngExt;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -195,6 +196,21 @@ impl Playlist {
         self.order.shuffle(&mut rand::rng());
         self.position = 0;
     }
+
+    /// Start a new shuffled pass with a different first file from the one on screen.
+    pub fn reshuffle(&mut self) -> bool {
+        if self.order.len() < 2 {
+            return false;
+        }
+        let current = self.current_index();
+        let mut rng = rand::rng();
+        self.order.shuffle(&mut rng);
+        if self.order[0] == current {
+            self.order.swap(0, rng.random_range(1..self.files.len()));
+        }
+        self.position = 0;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +276,36 @@ mod tests {
         let current = name(pl.current());
         pl.set_shuffled(false);
         assert_eq!(name(pl.current()), current);
+    }
+
+    #[test]
+    fn reshuffle_starts_a_full_pass_on_a_different_file() {
+        let mut pl = playlist(10);
+        assert!(!pl.reshuffle());
+        pl.set_shuffled(true);
+        for position in 0..10 {
+            pl.jump_first();
+            assert!(pl.step(position));
+            let current = pl.current_index();
+            assert!(pl.reshuffle());
+            assert_ne!(pl.current_index(), current);
+            assert!(pl.peek(-1).is_none());
+            let mut seen = vec![pl.current_index()];
+            while pl.step(1) {
+                seen.push(pl.current_index());
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..10).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn reshuffle_with_fewer_than_two_files_is_a_no_op() {
+        assert!(!playlist(0).reshuffle());
+        let mut pl = playlist(1);
+        pl.set_shuffled(true);
+        assert!(!pl.reshuffle());
+        assert_eq!(pl.current(), Some(&path(0)));
     }
 
     #[test]

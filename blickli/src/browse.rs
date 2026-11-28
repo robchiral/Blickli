@@ -184,6 +184,9 @@ impl AppDelegate {
         if self.cancel_compress() {
             return;
         }
+        if self.cancel_dedup() {
+            return;
+        }
         self.close_filter();
     }
 
@@ -310,7 +313,10 @@ impl AppDelegate {
             return;
         };
         let scanning = grid.scanning();
-        let busy = scanning || self.ivars().upscaling.get() || self.ivars().compressing.get();
+        let busy = scanning
+            || self.ivars().upscaling.get()
+            || self.ivars().compressing.get()
+            || self.ivars().deduping.get();
         if let Some(spinner) = self.ivars().spinner.get() {
             // SAFETY: no sender is passed.
             unsafe {

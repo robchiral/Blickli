@@ -7,6 +7,8 @@ mod compress_ui;
 mod controls;
 mod crop;
 mod decoder;
+mod dedup;
+mod dedup_ui;
 mod edit;
 mod editing;
 #[cfg(any(test, feature = "e2e"))]
@@ -229,6 +231,12 @@ pub struct DelegateIvars {
     compress_cancel: RefCell<Option<std::sync::Arc<AtomicBool>>>,
     compress_job_id: Cell<u64>,
     compressing: Cell<bool>,
+    dedup_mode: Cell<dedup::DedupMode>,
+    dedup_worker: OnceCell<std::sync::mpsc::Sender<editing::DedupJob>>,
+    dedup_cancel: RefCell<Option<std::sync::Arc<AtomicBool>>>,
+    dedup_job_id: Cell<u64>,
+    deduping: Cell<bool>,
+    dedup_review: RefCell<Option<Retained<dedup_ui::DedupReviewController>>>,
     #[cfg(any(test, feature = "e2e"))]
     e2e: RefCell<e2e::E2eState>,
 }
@@ -414,7 +422,8 @@ define_class!(
 
         #[unsafe(method(startSlideshow:))]
         fn start_slideshow_menu(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            self.start_from_grid();
+            let (files, start, _) = self.ivars().grid.get().unwrap().slideshow_request();
+            self.start_slideshow_files(files, start, false);
         }
 
         #[unsafe(method(toggleLoop:))]
@@ -445,6 +454,18 @@ define_class!(
             self.update_overlay();
             self.save_prefs();
             self.sync_prefs_controls();
+        }
+
+        #[unsafe(method(reshuffleSlideshow:))]
+        fn reshuffle_slideshow(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            if !self.action_enabled(Some(sel!(reshuffleSlideshow:))) {
+                return;
+            }
+            let reshuffled = self.ivars().show.borrow_mut().as_mut()
+                .is_some_and(|show| show.playlist.reshuffle());
+            if reshuffled {
+                self.show_current();
+            }
         }
 
         #[unsafe(method(setAutoAdvanceMenu:))]
@@ -881,6 +902,11 @@ define_class!(
         #[unsafe(method(compressFolder:))]
         fn compress_folder_action(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             self.compress_current_folder();
+        }
+
+        #[unsafe(method(findDuplicates:))]
+        fn find_duplicates_action(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            self.find_duplicates();
         }
 
         #[unsafe(method(prefsCompressTarget:))]

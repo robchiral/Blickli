@@ -15,6 +15,8 @@ use blickli_core::Orientation;
 use super::*;
 use crate::compress::{self, BatchProgress, BatchResult, CompressOptions};
 use crate::compress_ui::{self, CompressScope};
+use crate::dedup::{self, DedupMode, DedupPhase, DedupProgress, DedupResult};
+use crate::dedup_ui::{self, DedupReviewController, DedupScanRequest, DedupScope, FolderScope};
 use crate::edit::{self, CropRect, Cropped};
 use crate::upscale::{self, LoadedModel, Progress as UpscaleProgress, UpscaleSaveMode, UpscaleScale};
 
@@ -55,6 +57,14 @@ pub(crate) struct CompressJob {
     pub id: u64,
     pub paths: Vec<PathBuf>,
     pub options: CompressOptions,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub(crate) struct DedupJob {
+    pub id: u64,
+    pub files: Vec<(PathBuf, u64)>,
+    pub mode: DedupMode,
+    pub root: Option<PathBuf>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -313,6 +323,31 @@ fn spawn_compress_worker() -> Sender<CompressJob> {
     tx
 }
 
+fn spawn_dedup_worker() -> Sender<DedupJob> {
+    let (tx, rx) = channel::<DedupJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let _guard = ActiveGuard(&BACKGROUND_ACTIVE);
+            let id = job.id;
+            let result = dedup::scan_duplicates(
+                &job.files,
+                job.mode,
+                job.root,
+                &job.cancel,
+                |progress| {
+                    on_main(move |delegate| {
+                        delegate.dedup_progress(id, progress);
+                    });
+                },
+            );
+            on_main(move |delegate| {
+                delegate.dedup_done(id, result);
+            });
+        }
+    });
+    tx
+}
+
 /// Per-slideshow tracking for pending background rotation writes.
 #[derive(Default)]
 pub(crate) struct Saving {
@@ -337,13 +372,15 @@ impl Saving {
 }
 
 impl AppDelegate {
-    /// Returns `true` while any mutating file transfer, edit, upscale, or compression is active.
+    /// Returns `true` while any mutating file transfer, edit, upscale, compression, or deduplication is active.
     pub(crate) fn is_busy(&self) -> bool {
         self.ivars().transfer_busy.get()
             || editing()
             || self.ivars().pending_edits.get() > 0
             || self.is_upscaling_or_comparing()
             || self.is_compressing()
+            || self.is_deduping()
+            || self.ivars().dedup_review.borrow().is_some()
     }
 
     fn queue_edit(&self, job: EditJob) {
@@ -444,6 +481,12 @@ impl AppDelegate {
         }
         if let Some(cancel) = self.ivars().compress_cancel.borrow_mut().take() {
             cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.ivars().dedup_cancel.borrow_mut().take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(review) = self.ivars().dedup_review.borrow_mut().take() {
+            review.close();
         }
         let current = self
             .ivars()
@@ -1230,6 +1273,19 @@ impl AppDelegate {
         }
     }
 
+    /// Reuse the grid's already-scanned inventory when acting on the active folder.
+    fn preloaded_grid_sizes(&self, root: &Path, recursive: bool) -> Option<Vec<(PathBuf, u64)>> {
+        if self.current_scan().as_ref().is_some_and(|(r, rec)| r == root && *rec == recursive) {
+            self.ivars()
+                .grid
+                .get()
+                .filter(|grid| !grid.scanning())
+                .map(|grid| grid.file_sizes())
+        } else {
+            None
+        }
+    }
+
     /// Compress a folder (called from sidebar context menu or Image -> Compress Folder…).
     pub fn compress_folder(&self, root: PathBuf, initial_recursive: bool) {
         if self.is_busy() {
@@ -1239,16 +1295,7 @@ impl AppDelegate {
             self.show_status_message("Cannot read selected folder");
             return;
         }
-        // Reuse the grid's already-scanned inventory when compressing the active folder.
-        let preloaded = if self.current_scan() == Some((root.clone(), initial_recursive)) {
-            self.ivars()
-                .grid
-                .get()
-                .filter(|grid| !grid.scanning())
-                .map(|grid| grid.file_sizes())
-        } else {
-            None
-        };
+        let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
         self.run_compress_dialog(&CompressScope::Folder {
             root,
             initial_recursive,
@@ -1400,6 +1447,263 @@ impl AppDelegate {
         if result.cancelled && compressed_count > 0 {
             message.push_str(" (cancelled)");
         }
+        self.show_status_message(&message);
+        self.flash_overlay(&message);
+    }
+
+    pub(crate) fn is_deduping(&self) -> bool {
+        self.ivars().deduping.get()
+    }
+
+    pub(crate) fn cancel_dedup(&self) -> bool {
+        if !self.ivars().deduping.get() {
+            return false;
+        }
+        if let Some(cancel) = self.ivars().dedup_cancel.borrow().as_ref() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.show_status_message("Cancelling duplicate scan…");
+        true
+    }
+
+    /// Entry point for Image -> Find Duplicates… (menu and toolbar).
+    pub(crate) fn find_duplicates(&self) {
+        if self.is_busy() || self.ivars().show.borrow().is_some() {
+            return;
+        }
+        let selected = self.action_targets();
+        if selected.len() >= 2 {
+            let folder = self.current_scan().map(|(root, initial_recursive)| {
+                let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
+                FolderScope {
+                    root,
+                    initial_recursive,
+                    preloaded,
+                }
+            });
+            self.run_dedup_dialog(&DedupScope::Selection {
+                paths: selected,
+                folder,
+            });
+        } else if let Some((root, recursive)) = self.current_scan() {
+            self.find_duplicates_in_folder(root, recursive);
+        }
+    }
+
+    /// Entry point for finding duplicates inside a folder (sidebar context menu or active folder).
+    pub fn find_duplicates_in_folder(&self, root: PathBuf, initial_recursive: bool) {
+        if self.is_busy() || self.ivars().show.borrow().is_some() {
+            return;
+        }
+        if !grants::readable(&root) {
+            self.show_status_message("Cannot read selected folder");
+            return;
+        }
+        let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
+        self.run_dedup_dialog(&DedupScope::Folder(FolderScope {
+            root,
+            initial_recursive,
+            preloaded,
+        }));
+    }
+
+    fn run_dedup_dialog(&self, scope: &DedupScope) {
+        let initial = self.ivars().dedup_mode.get();
+        let Some(DedupScanRequest { mode, files, root }) =
+            dedup_ui::run_options_dialog(self.mtm(), scope, initial)
+        else {
+            return;
+        };
+        self.set_dedup_mode(mode);
+        if files.len() < 2 {
+            return;
+        }
+        self.queue_dedup(files, mode, root);
+    }
+
+    fn queue_dedup(&self, files: Vec<(PathBuf, u64)>, mode: DedupMode, root: Option<PathBuf>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = self.ivars().dedup_job_id.get().wrapping_add(1);
+        self.ivars().dedup_job_id.set(id);
+        *self.ivars().dedup_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+        self.ivars().deduping.set(true);
+        self.update_status();
+        self.show_status_message(&format!(
+            "Scanning {} images for duplicates…",
+            count_text(files.len())
+        ));
+        let worker = self.ivars().dedup_worker.get_or_init(spawn_dedup_worker);
+        BACKGROUND_ACTIVE.fetch_add(1, Ordering::AcqRel);
+        if worker
+            .send(DedupJob {
+                id,
+                files,
+                mode,
+                root,
+                cancel,
+            })
+            .is_err()
+        {
+            BACKGROUND_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            self.ivars().deduping.set(false);
+            *self.ivars().dedup_cancel.borrow_mut() = None;
+            self.update_status();
+        }
+    }
+
+    pub(crate) fn dedup_progress(&self, job_id: u64, progress: DedupProgress) {
+        if self.ivars().dedup_job_id.get() != job_id || !self.ivars().deduping.get() {
+            return;
+        }
+        let verb = match progress.phase {
+            DedupPhase::Hashing => "hashing",
+            DedupPhase::Indexing => "indexing",
+            DedupPhase::Verifying => "verifying",
+        };
+        self.show_status_message(&format!(
+            "Finding duplicates ({verb} {} of {})…",
+            count_text(progress.done),
+            count_text(progress.total)
+        ));
+    }
+
+    pub(crate) fn dedup_done(&self, job_id: u64, result: DedupResult) {
+        if self.ivars().dedup_job_id.get() != job_id {
+            return;
+        }
+        self.ivars().deduping.set(false);
+        *self.ivars().dedup_cancel.borrow_mut() = None;
+        self.update_status();
+
+        if result.cancelled {
+            self.show_status_message("Duplicate scan cancelled");
+            return;
+        }
+        if result.groups.is_empty() {
+            let msg = format!(
+                "No duplicates found among {} images",
+                count_text(result.scanned)
+            );
+            self.show_status_message(&msg);
+            let mtm = self.mtm();
+            let alert = objc2_app_kit::NSAlert::new(mtm);
+            alert.setAlertStyle(objc2_app_kit::NSAlertStyle::Informational);
+            alert.setMessageText(ns_string!("No Duplicates Found"));
+            let detail = match result.mode {
+                DedupMode::ExactOnly => format!(
+                    "Scanned {} images and found no byte-identical files.",
+                    count_text(result.scanned)
+                ),
+                DedupMode::ExactAndNearIdentical => format!(
+                    "Scanned {} images and found no identical or near-identical duplicates.",
+                    count_text(result.scanned)
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&detail));
+            alert.addButtonWithTitle(ns_string!("OK"));
+            alert.runModal();
+            return;
+        }
+
+        let group_count = result.groups.len();
+        let dup_count: usize = result
+            .groups
+            .iter()
+            .map(dedup::DuplicateGroup::trash_count)
+            .sum();
+        let bytes: u64 = result
+            .groups
+            .iter()
+            .map(dedup::DuplicateGroup::recoverable_bytes)
+            .sum();
+        self.show_status_message(&format!(
+            "Found {} duplicate {} ({} files, {} recoverable)",
+            count_text(group_count),
+            if group_count == 1 { "group" } else { "groups" },
+            count_text(dup_count),
+            format_bytes(bytes)
+        ));
+
+        let controller = DedupReviewController::show(
+            self.mtm(),
+            &objc2::Message::retain(self),
+            result,
+        );
+        *self.ivars().dedup_review.borrow_mut() = Some(controller);
+    }
+
+    pub(crate) fn dedup_review_closed(&self) {
+        *self.ivars().dedup_review.borrow_mut() = None;
+        self.update_status();
+    }
+
+    /// Move confirmed duplicate files to Trash and record a single undoable history batch.
+    pub(crate) fn commit_dedup_trash(&self, paths: &[PathBuf]) {
+        *self.ivars().dedup_review.borrow_mut() = None;
+        if paths.is_empty() || self.is_busy() {
+            return;
+        }
+        let sizes: HashMap<&Path, u64> = paths
+            .iter()
+            .filter_map(|p| {
+                std::fs::symlink_metadata(p)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| (p.as_path(), m.len()))
+            })
+            .collect();
+
+        let trashed = trash::move_to_trash(paths);
+        let freed: u64 = trashed
+            .moved
+            .iter()
+            .filter_map(|(orig, _)| sizes.get(orig.as_path()).copied())
+            .sum();
+        let moved: Vec<PathBuf> = trashed.moved.iter().map(|(orig, _)| orig.clone()).collect();
+        let restorable: Vec<(PathBuf, PathBuf)> = trashed
+            .moved
+            .iter()
+            .filter(|(_, landed)| !landed.as_os_str().is_empty())
+            .cloned()
+            .collect();
+
+        if !restorable.is_empty() {
+            self.ivars()
+                .history
+                .borrow_mut()
+                .record("deduplicate", Step::Trashed(restorable));
+            self.refresh_history_items();
+        }
+
+        if let Some(grid) = self.ivars().grid.get() {
+            grid.remove_and_advance(&moved);
+        }
+        self.drop_from_slideshow(&moved);
+        self.notice_files(&moved);
+
+        let message = if moved.is_empty() {
+            trash_message(&moved, &trashed.failed)
+        } else {
+            let mut text = if moved.len() == 1 {
+                format!(
+                    "Moved 1 duplicate to Trash — freed {}",
+                    format_bytes(freed)
+                )
+            } else {
+                format!(
+                    "Moved {} duplicates to Trash — freed {}",
+                    count_text(moved.len()),
+                    format_bytes(freed)
+                )
+            };
+            if let Some(first_err) = trashed.failed.first() {
+                text.push_str(&format!(
+                    ", {} failed: {first_err}",
+                    trashed.failed.len()
+                ));
+            }
+            text
+        };
         self.show_status_message(&message);
         self.flash_overlay(&message);
     }

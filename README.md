@@ -40,6 +40,11 @@ video player for sorting clips.
   folder trees (**Compress Folder…**) under a target size cap (0.5–10 MB) across
   parallel workers. Spatial downscaling at high quality runs before dropping
   encoder quality, keeping EXIF metadata and RGB ICC profiles intact.
+- **Duplicate detection.** Find byte-identical and strictly verified
+  near-identical copies (`⇧⌘D` or **Find Duplicates…** on any folder) across
+  re-encodes, format conversions, and resizes. Automatically pre-selects the
+  highest-quality copy to keep, with side-by-side and amplified difference
+  review before moving duplicates to Trash (`⌘Z` to undo).
 - **Safe editing and file workflows.** Lossless EXIF-tag rotation and horizontal
   flip (JPEG, HEIC/HEIF, PNG, TIFF), interactive crop, natural and EXIF-date
   sorting, filename filtering (`⌘F`), EXIF inspector (`⌘I`), quick move/copy with
@@ -83,14 +88,17 @@ Point **Blickli › Settings › General › Upscaling** at that folder, then pr
 
 ## Shortcuts
 
-All 52 menu and slideshow shortcuts can be customized in **Settings ›
-Shortcuts**; press `h` in a slideshow for the live reference.
+Customize menu and slideshow shortcuts in **Settings › Shortcuts**. Press `h`
+in a slideshow for the live reference.
+
+With Shuffle on, **Slideshow › Start Slideshow** picks a random first photo.
+Choose **Slideshow › Reshuffle** during a slideshow to start a new pass.
 
 | Context | Key Actions |
 | --- | --- |
 | **Browse** | `Return` / `⌘Y` slideshow · `⌘F` filter · `⌘I` info · `⌘⌫` Trash · `⇧⌘M` / `⌃⌘M` move / repeat · `⇧⌘C` / `⌃⌘C` copy / repeat · `⌘Z` undo |
 | **Slideshow** | `←` / `→` or scroll step · `Space` play/pause · `+` / `-` / `=` / `*` zoom · `i` / `I` / `p` overlays · `q` / `Esc` close |
-| **Edit** | `r` / `R` (`⌘]` / `⌘[`) rotate · `f` (`⇧⌘F`) flip · `c` (`⌘K`) crop · `u` (`⌘U`) upscale · `⇧⌘K` compress |
+| **Edit** | `r` / `R` (`⌘]` / `⌘[`) rotate · `f` (`⇧⌘F`) flip · `c` (`⌘K`) crop · `u` (`⌘U`) upscale · `⇧⌘K` compress · `⇧⌘D` duplicates |
 
 ## Development
 

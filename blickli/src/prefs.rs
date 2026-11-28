@@ -30,6 +30,7 @@ impl AppDelegate {
         self.ivars()
             .compress_options
             .set(compress_options_pref());
+        self.ivars().dedup_mode.set(dedup_mode_pref());
         self.ivars().shortcuts.borrow_mut().load_from_defaults();
         self.apply_shortcuts();
         self.ivars()
@@ -411,6 +412,14 @@ impl AppDelegate {
         }
         self.sync_prefs_controls();
     }
+
+    pub(crate) fn set_dedup_mode(&self, mode: crate::dedup::DedupMode) {
+        self.ivars().dedup_mode.set(mode);
+        if !e2e::enabled() {
+            NSUserDefaults::standardUserDefaults()
+                .setInteger_forKey(mode.tag(), ns_string!("dedupMode"));
+        }
+    }
 }
 
 /// Auto-advance interval encoded in tenths of a second (`0` = off).
@@ -530,6 +539,14 @@ fn compress_options_pref() -> crate::compress::CompressOptions {
         max_dims,
         fallback,
     }
+}
+
+fn dedup_mode_pref() -> crate::dedup::DedupMode {
+    if e2e::enabled() {
+        return crate::dedup::DedupMode::default();
+    }
+    let stored = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("dedupMode"));
+    crate::dedup::DedupMode::from_tag(stored)
 }
 
 const PREFS_WIDTH: f64 = 480.0;

@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 pub mod cache;
+pub mod dedup;
 pub mod history;
 mod listing;
 pub mod messages;

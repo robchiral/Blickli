@@ -154,6 +154,14 @@ impl AppDelegate {
                 && self.ivars().show.borrow().is_none()
                 && self.ivars().grid.get().is_some_and(|grid| grid.counts().0 > 0);
         }
+        if action == Some(sel!(reshuffleSlideshow:)) {
+            return !prefs_key
+                && !self.is_upscaling_or_comparing()
+                && !in_crop()
+                && self.ivars().show.borrow().as_ref().is_some_and(|show| {
+                    show.playlist.shuffled() && show.playlist.len() > 1
+                });
+        }
         let edits = [
             sel!(rotateLeft:),
             sel!(rotateRight:),
@@ -198,7 +206,7 @@ impl AppDelegate {
                 selected > 0
             };
         }
-        if action == Some(sel!(compressFolder:)) {
+        if action == Some(sel!(compressFolder:)) || action == Some(sel!(findDuplicates:)) {
             return !prefs_key
                 && self.ivars().show.borrow().is_none()
                 && !self.is_busy()
@@ -475,6 +483,8 @@ pub(crate) fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &
         Some(("Upscale…", sel!(upscaleImage:), Action::UpscaleImage)),
         Some(("Compress…", sel!(compressImage:), Action::CompressImage)),
         Some(("Compress Folder…", sel!(compressFolder:), Action::CompressFolder)),
+        None,
+        Some(("Find Duplicates…", sel!(findDuplicates:), Action::FindDuplicates)),
     ] {
         let Some((title, sel_action, shortcut_action)) = entry else {
             image_menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -528,6 +538,14 @@ pub(crate) fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &
     register_shortcut(delegate, Action::ToggleShuffle, &shuffle_item);
     show_menu.addItem(&loop_item);
     show_menu.addItem(&shuffle_item);
+    let reshuffle = menu_item(
+        mtm,
+        ns_string!("Reshuffle"),
+        sel!(reshuffleSlideshow:),
+        ns_string!(""),
+    );
+    register_shortcut(delegate, Action::Reshuffle, &reshuffle);
+    show_menu.addItem(&reshuffle);
 
     show_menu.addItem(&NSMenuItem::separatorItem(mtm));
     let auto_item = NSMenuItem::new(mtm);

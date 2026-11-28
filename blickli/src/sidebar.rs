@@ -252,7 +252,9 @@ define_class!(
     impl Sidebar {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            let enabled = if item.action() == Some(objc2::sel!(compressFolder:)) {
+            let enabled = if item.action() == Some(objc2::sel!(compressFolder:))
+                || item.action() == Some(objc2::sel!(findDuplicatesInFolder:))
+            {
                 !self
                     .ivars()
                     .delegate
@@ -293,23 +295,16 @@ define_class!(
 
         #[unsafe(method(compressFolder:))]
         fn compress_folder_action(&self, _sender: Option<&AnyObject>) {
-            let Some(index) = self.clicked_index() else { return };
-            let Some(delegate) = self.ivars().delegate.get() else {
-                return;
-            };
-            let path = self.path_of(index);
-            if grants::sandboxed() && !grants::readable(&path) {
-                let Some(granted) = delegate.ask_access(&path) else {
-                    return;
-                };
-                self.refresh_nodes_for(&path);
-                if granted != path {
-                    self.refresh_nodes_for(&granted);
-                }
-                delegate.compress_folder(granted, true);
-                return;
-            }
-            delegate.compress_folder(path, true);
+            self.with_clicked_folder_access(|delegate, path| {
+                delegate.compress_folder(path, true);
+            });
+        }
+
+        #[unsafe(method(findDuplicatesInFolder:))]
+        fn find_duplicates_in_folder_action(&self, _sender: Option<&AnyObject>) {
+            self.with_clicked_folder_access(|delegate, path| {
+                delegate.find_duplicates_in_folder(path, true);
+            });
         }
 
         #[unsafe(method(openInFinder:))]
@@ -574,6 +569,29 @@ impl Sidebar {
         }
     }
 
+    /// Resolve sandbox access for the right-clicked folder, then run `action`.
+    fn with_clicked_folder_access(&self, action: impl FnOnce(&AppDelegate, PathBuf)) {
+        let Some(index) = self.clicked_index() else {
+            return;
+        };
+        let Some(delegate) = self.ivars().delegate.get() else {
+            return;
+        };
+        let path = self.path_of(index);
+        if grants::sandboxed() && !grants::readable(&path) {
+            let Some(granted) = delegate.ask_access(&path) else {
+                return;
+            };
+            self.refresh_nodes_for(&path);
+            if granted != path {
+                self.refresh_nodes_for(&granted);
+            }
+            action(delegate, granted);
+        } else {
+            action(delegate, path);
+        }
+    }
+
     pub fn fill_context_menu(&self, menu: &NSMenu, index: usize) {
         if self.with_node(index, |node| node.section) {
             return;
@@ -581,9 +599,10 @@ impl Sidebar {
         let mtm = self.mtm();
         let path = self.path_of(index);
         let favorite = self.ivars().favorites.borrow().contains(&path);
-        let entries: [Option<(&str, objc2::runtime::Sel)>; 6] = [
+        let entries: [Option<(&str, objc2::runtime::Sel)>; 7] = [
             Some(("This Folder Only", objc2::sel!(scanFolderOnly:))),
             Some(("Compress Folder…", objc2::sel!(compressFolder:))),
+            Some(("Find Duplicates…", objc2::sel!(findDuplicatesInFolder:))),
             None,
             Some(if favorite {
                 ("Remove from Favorites", objc2::sel!(removeFavorite:))

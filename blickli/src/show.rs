@@ -10,7 +10,10 @@ impl AppDelegate {
             let Some(show) = show.as_mut() else { return };
             let before_len = show.playlist.len();
             let before_current = show.playlist.current().cloned();
-            show.playlist.remove_all(paths);
+            let removed = show.playlist.remove_all(paths);
+            for (path, slot) in removed {
+                show.removed_slides.insert(path, slot);
+            }
             for path in paths {
                 show.cache.remove(path);
                 show.view_states.remove(path);
@@ -47,6 +50,45 @@ impl AppDelegate {
         }
     }
 
+    /// Restore undone files back into the active slideshow playlist and show the first restored slide.
+    pub(crate) fn restore_to_slideshow(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let grid_places = {
+            let show = self.ivars().show.borrow();
+            let Some(show) = show.as_ref() else { return };
+            (!show.selection_only)
+                .then(|| self.ivars().grid.get().map(|grid| grid.places(paths)))
+                .flatten()
+        };
+        let restored = {
+            let mut show = self.ivars().show.borrow_mut();
+            let Some(show) = show.as_mut() else { return };
+            let current_pos = show.playlist.play_position();
+            let shuffled = show.playlist.shuffled();
+            let mut items = Vec::new();
+            for (index, path) in paths.iter().enumerate() {
+                if let Some(slot) = show.removed_slides.remove(path) {
+                    items.push((path.clone(), slot));
+                } else if let Some(file_index) = grid_places.as_ref().and_then(|p| p[index]) {
+                    items.push((
+                        path.clone(),
+                        blickli_core::RemovedSlide {
+                            file_index,
+                            play_position: current_pos,
+                            was_shuffled: shuffled,
+                        },
+                    ));
+                }
+            }
+            show.playlist.restore_all(items, true)
+        };
+        if restored {
+            self.show_current();
+        }
+    }
+
     /// Briefly display a status message over the slide even when the overlay is hidden.
     pub(crate) fn flash_overlay(&self, text: &str) {
         let overlay = {
@@ -77,15 +119,22 @@ impl AppDelegate {
     #[cfg(any(test, feature = "e2e"))]
     pub fn start_slideshow(&self, index: usize) {
         let files = self.ivars().grid.get().unwrap().paths();
-        self.start_slideshow_files(files, index, true);
+        self.start_slideshow_files(files, index, true, false);
     }
 
     pub(crate) fn start_from_grid(&self) {
-        let (files, start, keep_first) = self.ivars().grid.get().unwrap().slideshow_request();
-        self.start_slideshow_files(files, start, keep_first);
+        let (files, start, keep_first, selection_only) =
+            self.ivars().grid.get().unwrap().slideshow_request();
+        self.start_slideshow_files(files, start, keep_first, selection_only);
     }
 
-    pub(crate) fn start_slideshow_files(&self, files: Vec<PathBuf>, index: usize, keep_first: bool) {
+    pub(crate) fn start_slideshow_files(
+        &self,
+        files: Vec<PathBuf>,
+        index: usize,
+        keep_first: bool,
+        selection_only: bool,
+    ) {
         let mtm = self.mtm();
         if files.is_empty() {
             return;
@@ -168,6 +217,8 @@ impl AppDelegate {
             upscale_when_ready: false,
             upscale_preview: None,
             playlist,
+            selection_only,
+            removed_slides: HashMap::new(),
             pending_decode: None,
             cache: LruCache::new(SLIDE_CACHE_BYTES),
             view_states: HashMap::new(),

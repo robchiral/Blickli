@@ -82,6 +82,15 @@ impl AppDelegate {
         drop(store);
         self.update_overlay();
     }
+    /// Active editable text field editor, if any (e.g. Filter field or Open Panel text input).
+    pub(crate) fn active_text_editor(&self) -> Option<Retained<NSTextView>> {
+        let responder = NSApplication::sharedApplication(self.mtm())
+            .keyWindow()
+            .and_then(|window| window.firstResponder())?;
+        let text_view = responder.downcast::<NSTextView>().ok()?;
+        text_view.isEditable().then_some(text_view)
+    }
+
     pub(crate) fn menu_item_enabled(&self, item: &NSMenuItem) -> bool {
         let action = item.action();
         if action == Some(sel!(toggleSidebarMenu:)) {
@@ -97,15 +106,39 @@ impl AppDelegate {
             let selected = sort_tag(self.ivars().sort_order.get());
             item.setState(if item.tag() == selected { 1 } else { 0 });
         }
-        // Restore app-level undo/redo titles after an NSTextView field editor changes them.
-        if action == Some(sel!(undo:)) {
-            item.setTitle(&NSString::from_str(
-                &self.ivars().history.borrow().undo_title(),
-            ));
-        } else if action == Some(sel!(redo:)) {
-            item.setTitle(&NSString::from_str(
-                &self.ivars().history.borrow().redo_title(),
-            ));
+        if action == Some(sel!(undo:)) || action == Some(sel!(redo:)) {
+            let undoing = action == Some(sel!(undo:));
+            if let Some(editor) = self.active_text_editor() {
+                if let Some(manager) = editor.undoManager() {
+                    let title = if undoing {
+                        manager.undoMenuItemTitle()
+                    } else {
+                        manager.redoMenuItemTitle()
+                    };
+                    item.setTitle(&title);
+                    return if undoing {
+                        manager.canUndo()
+                    } else {
+                        manager.canRedo()
+                    };
+                }
+                item.setTitle(if undoing {
+                    ns_string!("Undo")
+                } else {
+                    ns_string!("Redo")
+                });
+                return false;
+            }
+            let title = {
+                let history = self.ivars().history.borrow();
+                if undoing {
+                    history.undo_title()
+                } else {
+                    history.redo_title()
+                }
+            };
+            item.setTitle(&NSString::from_str(&title));
+            return self.action_enabled(action);
         }
         self.action_enabled(action)
     }
@@ -116,12 +149,12 @@ impl AppDelegate {
             .prefs_window
             .get()
             .is_some_and(|window| window.isKeyWindow());
-        let editing_text = || {
+        let modal_open = || {
             NSApplication::sharedApplication(self.mtm())
-                .keyWindow()
-                .and_then(|window| window.firstResponder())
-                .is_some_and(|responder| responder.isKindOfClass(NSTextView::class()))
+                .modalWindow()
+                .is_some()
         };
+        let editing_text = || self.active_text_editor().is_some();
         let in_crop = || {
             self.ivars()
                 .show
@@ -130,7 +163,7 @@ impl AppDelegate {
                 .is_some_and(|show| show.view.crop_view().is_some())
         };
         if action == Some(sel!(undo:)) || action == Some(sel!(redo:)) {
-            if editing_text() || prefs_key || self.is_busy() || in_crop() {
+            if editing_text() || prefs_key || modal_open() || self.is_busy() || in_crop() {
                 return false;
             }
             let history = self.ivars().history.borrow();
@@ -425,14 +458,18 @@ pub(crate) fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &
         sel!(selectAll:),
         ns_string!("a"),
     );
-    // Nil target so active text fields receive ⌘Z and ⇧⌘Z first down the responder chain.
+    // Explicit target so NSWindow's default undo:/redo: (backed by its empty
+    // NSUndoManager) does not intercept ⌘Z and ⇧⌘Z ahead of AppDelegate.
+    // AppDelegate delegates back to the active text field editor while editing text.
     let undo = menu_item(mtm, ns_string!("Undo"), sel!(undo:), ns_string!("z"));
+    unsafe { undo.setTarget(Some(delegate)) };
     edit_menu.addItem(&undo);
     let _ = delegate.ivars().undo_item.set(undo);
     let redo = menu_item(mtm, ns_string!("Redo"), sel!(redo:), ns_string!("z"));
     redo.setKeyEquivalentModifierMask(
         objc2_app_kit::NSEventModifierFlags::Command | objc2_app_kit::NSEventModifierFlags::Shift,
     );
+    unsafe { redo.setTarget(Some(delegate)) };
     edit_menu.addItem(&redo);
     let _ = delegate.ivars().redo_item.set(redo);
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));

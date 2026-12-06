@@ -988,7 +988,7 @@ impl ShortcutStore {
             format!("{} / ?", k(Action::SlideToggleHelp))
         };
 
-        let rows: [(&str, &str, &str, &str); 13] = [
+        let rows: [(&str, &str, &str, &str); 14] = [
             (&next, "next slide", &prev, "previous slide"),
             (&k(Action::SlidePlayPause), "next / pause", "⌥ + arrow", "step in sorted order"),
             ("Page Up", "back 10", "Page Down", "forward 10"),
@@ -1000,6 +1000,7 @@ impl ShortcutStore {
             (&k(Action::SlideToggleExif), "EXIF info", &k(Action::SlideTogglePath), "full path"),
             (&help_key, "toggle help", &k(Action::GetInfo), "info panel"),
             (&k(Action::MoveToTrash), "move to Trash", &move_keys, "move / move again"),
+            ("⌘Z", "undo", "⇧⌘Z", "redo"),
             (&k(Action::CompressImage), "compress", &close, "close slideshow"),
             ("Click / Scroll", "step slides", "Drag", "pan when zoomed"),
         ];

@@ -24,7 +24,7 @@ pub use order::{
     apply_inserts, file_info_cmp, merge_sorted_by, natural_str_cmp, sort_files, SortOrder,
 };
 pub use orientation::Orientation;
-pub use playlist::Playlist;
+pub use playlist::{Playlist, RemovedSlide};
 pub use scan::{collect_images, in_folder_scan};
 pub use thumbnails::ThumbnailRequest;
 

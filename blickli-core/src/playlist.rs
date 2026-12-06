@@ -2,8 +2,16 @@
 
 use rand::seq::SliceRandom;
 use rand::RngExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Original position of a slide removed from a playlist, used to restore it on undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovedSlide {
+    pub file_index: usize,
+    pub play_position: usize,
+    pub was_shuffled: bool,
+}
 
 pub struct Playlist {
     files: Vec<PathBuf>,
@@ -44,6 +52,11 @@ impl Playlist {
         } else {
             self.position
         }
+    }
+
+    /// Current play position in the active order (shuffled or sorted).
+    pub fn play_position(&self) -> usize {
+        self.position
     }
 
     pub fn current(&self) -> Option<&PathBuf> {
@@ -131,9 +144,10 @@ impl Playlist {
     }
 
     /// Remove `paths` in one pass, keeping the play position on the next remaining item.
-    pub fn remove_all(&mut self, paths: &[PathBuf]) {
+    /// Returns each removed path alongside its prior position so undo can restore it in place.
+    pub fn remove_all(&mut self, paths: &[PathBuf]) -> Vec<(PathBuf, RemovedSlide)> {
         if paths.is_empty() || self.files.is_empty() {
-            return;
+            return Vec::new();
         }
         let going: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         let mut kept = 0;
@@ -148,8 +162,41 @@ impl Playlist {
             })
             .collect();
         if kept == self.files.len() {
-            return;
+            return Vec::new();
         }
+        let removed: Vec<(PathBuf, RemovedSlide)> = if self.shuffled() {
+            self.order
+                .iter()
+                .enumerate()
+                .filter(|&(_, &file_index)| new_index[file_index].is_none())
+                .map(|(play_position, &file_index)| {
+                    (
+                        self.files[file_index].clone(),
+                        RemovedSlide {
+                            file_index,
+                            play_position,
+                            was_shuffled: true,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            self.files
+                .iter()
+                .enumerate()
+                .filter(|&(file_index, _)| new_index[file_index].is_none())
+                .map(|(file_index, file)| {
+                    (
+                        file.clone(),
+                        RemovedSlide {
+                            file_index,
+                            play_position: file_index,
+                            was_shuffled: false,
+                        },
+                    )
+                })
+                .collect()
+        };
         let gone = |file: &usize| new_index[*file].is_none();
         if self.shuffled() {
             self.position -= self.order[..self.position]
@@ -166,6 +213,88 @@ impl Playlist {
             new_index[index - 1].is_some()
         });
         self.position = self.position.min(self.files.len().saturating_sub(1));
+        removed
+    }
+
+    /// Re-insert previously removed (or newly returned) slides, preserving sorted and shuffled order.
+    /// When `select_first` is `true`, moves the current slide to the first inserted item.
+    /// Returns `true` if at least one slide was inserted.
+    pub fn restore_all(&mut self, items: Vec<(PathBuf, RemovedSlide)>, select_first: bool) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let mut seen: HashSet<PathBuf> = self.files.iter().cloned().collect();
+        let pending: Vec<(PathBuf, RemovedSlide)> = items
+            .into_iter()
+            .filter(|(path, _)| seen.insert(path.clone()))
+            .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        let target_path = if select_first {
+            Some(pending[0].0.clone())
+        } else {
+            self.current().cloned()
+        };
+        let mut by_file: Vec<(PathBuf, RemovedSlide)> = pending.clone();
+        by_file.sort_by_key(|(_, slot)| slot.file_index);
+
+        if self.shuffled() {
+            for (path, slot) in by_file {
+                let fi = slot.file_index.min(self.files.len());
+                self.files.insert(fi, path);
+                for idx in &mut self.order {
+                    if *idx >= fi {
+                        *idx += 1;
+                    }
+                }
+            }
+            let restored_set: HashSet<&Path> =
+                pending.iter().map(|(path, _)| path.as_path()).collect();
+            let final_index: HashMap<&Path, usize> = self
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| restored_set.contains(path.as_path()))
+                .map(|(i, path)| (path.as_path(), i))
+                .collect();
+            let fallback_pos = self.position;
+            let mut by_play: Vec<(usize, usize)> = pending
+                .iter()
+                .filter_map(|(path, slot)| {
+                    let fi = *final_index.get(path.as_path())?;
+                    let play_pos = if slot.was_shuffled {
+                        slot.play_position
+                    } else {
+                        fallback_pos
+                    };
+                    Some((play_pos, fi))
+                })
+                .collect();
+            by_play.sort_by_key(|&(play_pos, _)| play_pos);
+            for (play_pos, fi) in by_play {
+                let pp = play_pos.min(self.order.len());
+                self.order.insert(pp, fi);
+            }
+            if let Some(target) = target_path {
+                if let Some(fi) = self.files.iter().position(|p| *p == target) {
+                    if let Some(pos) = self.order.iter().position(|&i| i == fi) {
+                        self.position = pos;
+                    }
+                }
+            }
+        } else {
+            for (path, slot) in by_file {
+                let fi = slot.file_index.min(self.files.len());
+                self.files.insert(fi, path);
+            }
+            if let Some(target) = target_path {
+                if let Some(pos) = self.files.iter().position(|p| *p == target) {
+                    self.position = pos;
+                }
+            }
+        }
+        true
     }
 
     /// Update a path in place (e.g. when a crop converts formats).
@@ -373,5 +502,132 @@ mod tests {
         playlist.rename(Path::new("b.webp"), Path::new("b.png"));
         assert_eq!(playlist.current(), Some(&PathBuf::from("b.png")));
         assert_eq!(playlist.len(), 3);
+    }
+
+    #[test]
+    fn restoring_removed_slides_puts_them_back_in_order() {
+        let mut pl = playlist(5);
+        pl.step(1);
+        assert_eq!(name(pl.current()), "1.jpg");
+
+        let removed_1 = pl.remove_all(&[path(1)]);
+        assert_eq!(name(pl.current()), "2.jpg");
+        let removed_2 = pl.remove_all(&[path(2)]);
+        assert_eq!(name(pl.current()), "3.jpg");
+
+        // LIFO undo restores each file to its original index and focuses it.
+        assert!(pl.restore_all(removed_2, true));
+        assert_eq!(name(pl.current()), "2.jpg");
+        assert_eq!(pl.current_index(), 1);
+        assert!(pl.restore_all(removed_1, true));
+        assert_eq!(name(pl.current()), "1.jpg");
+        assert_eq!(pl.current_index(), 1);
+        assert_eq!(pl.len(), 5);
+        for i in 0..5 {
+            pl.jump_first();
+            if i > 0 {
+                assert!(pl.step(i as i64));
+            }
+            assert_eq!(pl.current(), Some(&path(i)));
+        }
+
+        // Duplicate restores are ignored.
+        assert!(!pl.restore_all(
+            vec![(
+                path(1),
+                RemovedSlide {
+                    file_index: 1,
+                    play_position: 1,
+                    was_shuffled: false,
+                }
+            )],
+            true
+        ));
+
+        // Batch remove and restore preserves sorted order.
+        let batch = pl.remove_all(&[path(1), path(3)]);
+        assert_eq!(pl.len(), 3);
+        assert!(pl.restore_all(batch, true));
+        assert_eq!(pl.len(), 5);
+        assert_eq!(name(pl.current()), "1.jpg");
+        for i in 0..5 {
+            pl.jump_first();
+            if i > 0 {
+                assert!(pl.step(i as i64));
+            }
+            assert_eq!(pl.current(), Some(&path(i)));
+        }
+    }
+
+    #[test]
+    fn restoring_while_shuffled_preserves_permutation_and_position() {
+        let mut pl = playlist(6);
+        pl.set_shuffled(true);
+        let original_walk: Vec<PathBuf> = {
+            pl.jump_first();
+            let mut v = vec![pl.current().unwrap().clone()];
+            while pl.step(1) {
+                v.push(pl.current().unwrap().clone());
+            }
+            v
+        };
+
+        // Remove the second and third items in play order, then undo in LIFO order.
+        pl.jump_first();
+        assert!(pl.step(1));
+        let first_removed_path = pl.current().unwrap().clone();
+        let removed_a = pl.remove_all(std::slice::from_ref(&first_removed_path));
+        let second_removed_path = pl.current().unwrap().clone();
+        let removed_b = pl.remove_all(std::slice::from_ref(&second_removed_path));
+
+        assert!(pl.restore_all(removed_b, true));
+        assert_eq!(pl.current(), Some(&second_removed_path));
+        assert!(pl.restore_all(removed_a, true));
+        assert_eq!(pl.current(), Some(&first_removed_path));
+
+        let restored_walk: Vec<PathBuf> = {
+            pl.jump_first();
+            let mut v = vec![pl.current().unwrap().clone()];
+            while pl.step(1) {
+                v.push(pl.current().unwrap().clone());
+            }
+            v
+        };
+        assert_eq!(restored_walk, original_walk);
+
+        // Batch removal while shuffled restores the exact play sequence.
+        let batch = pl.remove_all(&[original_walk[1].clone(), original_walk[4].clone()]);
+        assert_eq!(pl.len(), 4);
+        assert!(pl.restore_all(batch, true));
+        let batch_walk: Vec<PathBuf> = {
+            pl.jump_first();
+            let mut v = vec![pl.current().unwrap().clone()];
+            while pl.step(1) {
+                v.push(pl.current().unwrap().clone());
+            }
+            v
+        };
+        assert_eq!(batch_walk, original_walk);
+
+        // Removing while shuffled, toggling shuffle off, then restoring puts it in sorted order.
+        let dropped = pl.remove_all(&[path(2)]);
+        pl.set_shuffled(false);
+        assert!(pl.restore_all(dropped, true));
+        assert_eq!(pl.current(), Some(&path(2)));
+        assert_eq!(pl.current_index(), 2);
+        assert_eq!(pl.len(), 6);
+
+        // Removing while unshuffled, toggling shuffle on, then restoring keeps a full permutation.
+        let dropped = pl.remove_all(&[path(4)]);
+        pl.set_shuffled(true);
+        assert!(pl.restore_all(dropped, true));
+        assert_eq!(pl.current(), Some(&path(4)));
+        pl.jump_first();
+        let mut seen = vec![pl.current_index()];
+        while pl.step(1) {
+            seen.push(pl.current_index());
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..6).collect::<Vec<_>>());
     }
 }

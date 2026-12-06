@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 
+use objc2::ClassType;
 use objc2_app_kit::NSView;
 
 use crate::*;
@@ -94,8 +95,12 @@ fn perform_menu_item(menu_title: &str, item_title: &str) -> bool {
         if submenu.title().to_string() != menu_title {
             continue;
         }
+        submenu.update();
         for (index, entry) in submenu.itemArray().iter().enumerate() {
             if entry.title().to_string().starts_with(item_title) {
+                if !entry.isEnabled() {
+                    return false;
+                }
                 submenu.performActionForItemAtIndex(index as isize);
                 return true;
             }
@@ -1334,7 +1339,11 @@ pub fn run_step(delegate: &AppDelegate) {
                 !std::path::Path::new(&format!("{root}/{}", undo_name())).exists(),
                 "trashed file left the folder",
             );
-            delegate.e2e_undo();
+            check(
+                state,
+                perform_menu_item("Edit", "Undo"),
+                "menu item 'Undo' fired",
+            );
             check(
                 state,
                 std::path::Path::new(&format!("{root}/{}", undo_name())).exists(),
@@ -1353,14 +1362,18 @@ pub fn run_step(delegate: &AppDelegate) {
                 delegate.e2e_file_count() == 5,
                 "the restored file is in the grid",
             );
-            delegate.e2e_redo();
+            check(
+                state,
+                perform_menu_item("Edit", "Redo"),
+                "menu item 'Redo' fired",
+            );
             check(
                 state,
                 !std::path::Path::new(&format!("{root}/{}", undo_name())).exists(),
                 "redo culled it again",
             );
             // Undo once more, then move it away and undo that too.
-            delegate.e2e_undo();
+            perform_menu_item("Edit", "Undo");
         }
         71 => {
             let _ = std::fs::create_dir_all(transfer_folder());
@@ -1372,12 +1385,26 @@ pub fn run_step(delegate: &AppDelegate) {
                 return;
             }
             let root = std::env::args().nth(1).expect("e2e runs with a folder arg");
+            let folder_name = std::path::Path::new(&transfer_folder())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             check(
                 state,
                 std::path::Path::new(&format!("{}/{}", transfer_folder(), undo_name())).exists(),
                 "the file moved to the target folder",
             );
-            delegate.e2e_undo();
+            check(
+                state,
+                delegate.e2e_undo_title() == format!("Undo move to {folder_name}"),
+                "Edit menu names the move destination",
+            );
+            check(
+                state,
+                perform_menu_item("Edit", "Undo"),
+                "menu item 'Undo' fired for move",
+            );
             check(
                 state,
                 std::path::Path::new(&format!("{root}/{}", undo_name())).exists()
@@ -1385,6 +1412,23 @@ pub fn run_step(delegate: &AppDelegate) {
                         .exists(),
                 "undo walked the move back",
             );
+            check(
+                state,
+                delegate.e2e_selected_name().as_deref() == Some(undo_name().as_str()),
+                "undo re-selected the restored file in the grid",
+            );
+            check(
+                state,
+                perform_menu_item("Edit", "Redo"),
+                "menu item 'Redo' fired for move",
+            );
+            check(
+                state,
+                std::path::Path::new(&format!("{}/{}", transfer_folder(), undo_name())).exists()
+                    && !std::path::Path::new(&format!("{root}/{}", undo_name())).exists(),
+                "redo moved the file back to the target folder",
+            );
+            perform_menu_item("Edit", "Undo");
             let _ = std::fs::remove_file(format!("{root}/{}", undo_name()));
             let _ = std::fs::remove_dir_all(transfer_folder());
         }
@@ -1766,6 +1810,50 @@ pub fn run_step(delegate: &AppDelegate) {
             );
             let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
             let _ = std::fs::remove_dir_all(&locked);
+        }
+        95 => {
+            // Undo move during a slideshow brings the slide back into the playlist and shows it.
+            let root = std::env::args().nth(1).expect("e2e runs with a folder arg");
+            let made = std::fs::create_dir_all(transfer_folder()).is_ok();
+            let copied = std::fs::copy(
+                format!("{root}/img2.heic"),
+                format!("{root}/{}", undo_name()),
+            )
+            .is_ok();
+            check(state, made && copied, "slideshow undo test file ready");
+        }
+        96 => {
+            if wait_for_count(state, delegate, 5) {
+                return;
+            }
+            delegate.start_slideshow(4);
+            delegate.e2e_transfer(&transfer_folder(), true);
+        }
+        97 => {
+            if wait_for_transfer(state, delegate) {
+                return;
+            }
+            let root = std::env::args().nth(1).expect("e2e runs with a folder arg");
+            check(
+                state,
+                delegate.e2e_playlist_len() == Some(4),
+                "moved slide left the slideshow playlist",
+            );
+            check(
+                state,
+                perform_menu_item("Edit", "Undo"),
+                "menu item 'Undo' fired during slideshow",
+            );
+            check(
+                state,
+                std::path::Path::new(&format!("{root}/{}", undo_name())).exists()
+                    && delegate.e2e_playlist_len() == Some(5)
+                    && delegate.e2e_slide_name().as_deref() == Some(undo_name().as_str()),
+                "undo restored the moved slide back into the slideshow",
+            );
+            delegate.end_slideshow();
+            let _ = std::fs::remove_file(format!("{root}/{}", undo_name()));
+            let _ = std::fs::remove_dir_all(transfer_folder());
         }
         _ => {
             let failures = state.borrow().failures.clone();

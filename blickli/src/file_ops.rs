@@ -170,10 +170,10 @@ impl AppDelegate {
             Transfer::Copy => Step::Copied(done.iter().map(|(_, to)| to.clone()).collect()),
         };
         let label = match kind {
-            Transfer::Move => "move",
-            Transfer::Copy => "copy",
+            Transfer::Move => format!("move to {}", folder_label(folder)),
+            Transfer::Copy => "copy".to_owned(),
         };
-        self.ivars().history.borrow_mut().record(label, step);
+        self.ivars().history.borrow_mut().record(&label, step);
         self.refresh_history_items();
         if !done.is_empty() {
             let (slot, key) = match kind {
@@ -218,6 +218,26 @@ impl AppDelegate {
             return changed;
         }
         Vec::new()
+    }
+
+    /// Handle Edit › Undo (`⌘Z`) and Edit › Redo (`⇧⌘Z`), delegating to an active text
+    /// field's undo manager while editing text.
+    pub(crate) fn perform_undo_or_redo(&self, undoing: bool) {
+        if let Some(editor) = self.active_text_editor() {
+            if let Some(manager) = editor.undoManager() {
+                if undoing && manager.canUndo() {
+                    manager.undo();
+                } else if !undoing && manager.canRedo() {
+                    manager.redo();
+                }
+            }
+            return;
+        }
+        let action = if undoing { sel!(undo:) } else { sel!(redo:) };
+        if !self.action_enabled(Some(action)) {
+            return;
+        }
+        self.take_back(undoing);
     }
 
     /// Undo (`undoing == true`) or redo the top history entry.
@@ -342,6 +362,13 @@ impl AppDelegate {
         self.drop_from_slideshow(left);
         let touched: Vec<PathBuf> = left.iter().chain(arrived.iter()).cloned().collect();
         self.notice_files(&touched);
+        if undoing && !arrived.is_empty() {
+            if self.ivars().show.borrow().is_some() {
+                self.restore_to_slideshow(arrived);
+            } else if let Some(grid) = self.ivars().grid.get() {
+                grid.select_existing_paths(arrived);
+            }
+        }
         {
             let mut history = self.ivars().history.borrow_mut();
             let entry = Entry {

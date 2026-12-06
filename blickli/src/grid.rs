@@ -984,7 +984,7 @@ impl GridView {
 
     /// Each path's index in the grid, in the order given. One pass however many
     /// paths.
-    fn places(&self, paths: &[PathBuf]) -> Vec<Option<usize>> {
+    pub fn places(&self, paths: &[PathBuf]) -> Vec<Option<usize>> {
         let wanted: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         let mut found: HashMap<&Path, usize> = HashMap::with_capacity(wanted.len());
         for (index, info) in self.ivars().files.borrow().iter().enumerate() {
@@ -1010,9 +1010,9 @@ impl GridView {
         }
     }
 
-    /// Return `(paths, start_index, keep_first)` for starting a slideshow:
+    /// Return `(paths, start_index, keep_first, selection_only)` for starting a slideshow:
     /// 0–1 selected plays all visible files from the selection; 2+ selected plays only the selection.
-    pub fn slideshow_request(&self) -> (Vec<PathBuf>, usize, bool) {
+    pub fn slideshow_request(&self) -> (Vec<PathBuf>, usize, bool, bool) {
         let selected = self.ivars().selected.borrow();
         if selected.len() >= 2 {
             let files = self.ivars().files.borrow();
@@ -1028,10 +1028,10 @@ impl GridView {
                 .get()
                 .and_then(|f| valid.iter().position(|&i| i == f))
                 .unwrap_or(0);
-            (paths, start, false)
+            (paths, start, false, true)
         } else {
             let start = selected.first().copied().unwrap_or(0);
-            (self.paths(), start, selected.len() == 1)
+            (self.paths(), start, selected.len() == 1, false)
         }
     }
 
@@ -1293,6 +1293,20 @@ impl GridView {
     /// Select these files and focus the first found.
     pub fn select_paths(&self, paths: &[PathBuf]) {
         let indices: Vec<usize> = self.places(paths).into_iter().flatten().collect();
+        self.apply_selection_indices(&indices);
+    }
+
+    /// Select any of `paths` currently visible in the grid without clearing the selection if none match.
+    pub fn select_existing_paths(&self, paths: &[PathBuf]) -> bool {
+        let indices: Vec<usize> = self.places(paths).into_iter().flatten().collect();
+        if indices.is_empty() {
+            return false;
+        }
+        self.apply_selection_indices(&indices);
+        true
+    }
+
+    fn apply_selection_indices(&self, indices: &[usize]) {
         {
             let mut selected = self.ivars().selected.borrow_mut();
             selected.clear();

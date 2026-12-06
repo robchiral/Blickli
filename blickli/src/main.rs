@@ -58,8 +58,7 @@ use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{
-    define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadMarker,
-    MainThreadOnly,
+    define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
@@ -126,6 +125,10 @@ struct Show {
     /// Cached bitmaps for the active interactive upscale comparison.
     upscale_preview: Option<UpscalePreview>,
     playlist: Playlist,
+    /// True when started from a multi-selection subset rather than the full folder.
+    selection_only: bool,
+    /// Positions of slides dropped during this show so undo restores them in place.
+    removed_slides: HashMap<PathBuf, blickli_core::RemovedSlide>,
     /// In-flight high-res zoom decode `(path, target_max_px)`.
     pending_decode: Option<(PathBuf, i32)>,
     cache: LruCache<PathBuf, (Retained<NSImage>, CGSize)>,
@@ -422,8 +425,9 @@ define_class!(
 
         #[unsafe(method(startSlideshow:))]
         fn start_slideshow_menu(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            let (files, start, _) = self.ivars().grid.get().unwrap().slideshow_request();
-            self.start_slideshow_files(files, start, false);
+            let (files, start, _, selection_only) =
+                self.ivars().grid.get().unwrap().slideshow_request();
+            self.start_slideshow_files(files, start, false, selection_only);
         }
 
         #[unsafe(method(toggleLoop:))]
@@ -613,12 +617,12 @@ define_class!(
 
         #[unsafe(method(undo:))]
         fn undo_action(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            self.take_back(true);
+            self.perform_undo_or_redo(true);
         }
 
         #[unsafe(method(redo:))]
         fn redo_action(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            self.take_back(false);
+            self.perform_undo_or_redo(false);
         }
 
         #[unsafe(method(openWith:))]

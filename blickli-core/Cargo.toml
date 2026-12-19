@@ -9,6 +9,7 @@ repository = "https://github.com/robchiral/Blickli"
 [dependencies]
 lexical-sort = "0.3"
 notify = "8"
+sha2 = "0.11"
 rand = { version = "0.10", features = ["unbiased"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

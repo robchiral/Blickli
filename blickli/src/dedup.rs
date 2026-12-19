@@ -141,25 +141,25 @@ pub fn scan_duplicates(
     }
 
     if mode == DedupMode::ExactOnly {
-        // Read header metadata only for files inside exact duplicate groups.
-        let mut needed: Vec<usize> = exact_clusters.iter().flatten().copied().collect();
-        needed.sort_unstable();
-        needed.dedup();
-        let meta_map = read_metadata_batch(files, &needed, cancel);
-        if cancel.load(Ordering::Acquire) {
-            return DedupResult::empty(scanned, mode, root, true);
+        // Only duplicate groups need metadata. Read one header per distinct file
+        // and keep the compact indices local to grouping.
+        let needed: Vec<_> = exact_clusters.iter().map(|cluster| cluster[0]).collect();
+        let mut headers = read_metadata_batch(files, &needed, cancel);
+        let mut metadata = Vec::new();
+        let mut clusters = Vec::with_capacity(exact_clusters.len());
+        for cluster in exact_clusters {
+            if cancel.load(Ordering::Acquire) {
+                return DedupResult::empty(scanned, mode, root, true);
+            }
+            let start = metadata.len();
+            let header = headers.remove(&cluster[0]).unwrap();
+            metadata.push(header);
+            for &idx in &cluster[1..] {
+                metadata.push(copy_metadata(&metadata[start], &files[idx].0));
+            }
+            clusters.push((start..metadata.len()).collect());
         }
-        let all_meta: Vec<ImageMetadata> = files
-            .iter()
-            .enumerate()
-            .map(|(i, (p, s))| {
-                meta_map
-                    .get(&i)
-                    .cloned()
-                    .unwrap_or_else(|| ImageMetadata::fallback(p.clone(), *s))
-            })
-            .collect();
-        let groups = build_duplicate_groups(&all_meta, &exact_clusters, &[], root.as_deref());
+        let groups = build_duplicate_groups(&metadata, &clusters, &[], root.as_deref());
         return DedupResult {
             groups,
             scanned,
@@ -239,35 +239,21 @@ pub fn scan_duplicates(
 
     let verified_edges = verified_edges.into_inner().unwrap();
 
-    // Populate metadata for non-representative exact-cluster siblings by cloning their
-    // representative's decoded properties and filling each sibling's own path and mtime.
-    let mut all_meta: Vec<ImageMetadata> = files
-        .iter()
-        .enumerate()
-        .map(|(i, (p, s))| {
-            rep_meta_map
-                .get(&i)
-                .cloned()
-                .unwrap_or_else(|| ImageMetadata::fallback(p.clone(), *s))
-        })
-        .collect();
     for cluster in &exact_clusters {
-        if let Some(rep_meta) = cluster.first().and_then(|&rep| rep_meta_map.get(&rep)) {
-            for &idx in &cluster[1..] {
-                let (path, size) = &files[idx];
-                let modified = std::fs::symlink_metadata(path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(UNIX_EPOCH);
-                all_meta[idx] = ImageMetadata {
-                    path: path.clone(),
-                    size: *size,
-                    modified,
-                    ..rep_meta.clone()
-                };
-            }
+        for &idx in &cluster[1..] {
+            let meta = copy_metadata(&rep_meta_map[&cluster[0]], &files[idx].0);
+            rep_meta_map.insert(idx, meta);
         }
     }
+    let all_meta: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (path, size))| {
+            rep_meta_map
+                .remove(&i)
+                .unwrap_or_else(|| ImageMetadata::fallback(path.clone(), *size))
+        })
+        .collect();
 
     let groups =
         build_duplicate_groups(&all_meta, &exact_clusters, &verified_edges, root.as_deref());
@@ -277,6 +263,18 @@ pub fn scan_duplicates(
         mode,
         root,
         cancelled: false,
+    }
+}
+
+fn copy_metadata(source: &ImageMetadata, path: &Path) -> ImageMetadata {
+    let modified = std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .unwrap_or(UNIX_EPOCH);
+    ImageMetadata {
+        path: path.to_path_buf(),
+        modified,
+        ..source.clone()
     }
 }
 

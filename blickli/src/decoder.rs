@@ -150,8 +150,9 @@ fn exposure(seconds: f64) -> String {
     if seconds <= 0.0 {
         return String::new();
     }
-    if seconds >= 1.0 {
-        format!("{seconds:.1} s")
+    // Cameras show slow exposures in decimals: 0.8 s, not 1/1 s.
+    if seconds >= 0.3 {
+        format!("{} s", (seconds * 10.0).round() / 10.0)
     } else {
         format!("1/{:.0} s", 1.0 / seconds)
     }
@@ -293,6 +294,10 @@ impl ImageDecoder for ImageIoDecoder {
         })
     }
 
+    fn dimensions(&self, path: &Path) -> Option<(i64, i64)> {
+        objc2::rc::autoreleasepool(|_| image_dimensions(path))
+    }
+
     fn file_dates(&self, path: &Path, want_exif: bool) -> FileDates {
         objc2::rc::autoreleasepool(|_| FileDates {
             exif_date: want_exif.then(|| exif_date(path)).flatten(),
@@ -397,6 +402,16 @@ mod tests {
             .decode_frames(Path::new("/x/a.jpg"))
             .is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn exposures_read_as_a_camera_shows_them() {
+        assert_eq!(exposure(1.0 / 250.0), "1/250 s");
+        assert_eq!(exposure(0.25), "1/4 s");
+        assert_eq!(exposure(0.8), "0.8 s");
+        assert_eq!(exposure(2.5), "2.5 s");
+        assert_eq!(exposure(30.0), "30 s");
+        assert_eq!(exposure(0.0), "");
     }
 
     #[test]

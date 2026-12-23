@@ -16,6 +16,7 @@ mod order;
 pub mod orientation;
 pub mod playlist;
 mod scan;
+mod slides;
 mod thumbnails;
 pub mod transfer;
 
@@ -29,6 +30,7 @@ pub use scan::{collect_images, in_folder_scan};
 pub use thumbnails::ThumbnailRequest;
 
 use scan::{file_info, is_image, walk, Scan};
+use slides::{Generations, SlideBacklog, SlideRequest};
 
 /// Platform image decoder. Decodes cap the long edge at `max_px` and apply EXIF orientation.
 pub trait ImageDecoder: Send + Sync + 'static {
@@ -38,6 +40,11 @@ pub trait ImageDecoder: Send + Sync + 'static {
     /// Thumbnail decode; override on platforms with an embedded-preview fast path.
     fn decode_thumb(&self, path: &Path, max_px: i32) -> Option<Self::Image> {
         self.decode(path, max_px)
+    }
+
+    /// Full pixel size as shown (EXIF orientation applied), from the header alone.
+    fn dimensions(&self, _path: &Path) -> Option<(i64, i64)> {
+        None
     }
 
     /// Read date added (and EXIF capture date when `want_exif` is true) on demand.
@@ -83,11 +90,14 @@ pub enum Event<I> {
     SlideReady {
         path: PathBuf,
         image: I,
+        /// Full size of the file, which a capped decode may be smaller than.
+        natural: Option<(i64, i64)>,
         generation: u64,
     },
     SlideFramesReady {
         path: PathBuf,
         frames: Vec<(I, f64)>,
+        natural: Option<(i64, i64)>,
         generation: u64,
     },
     DecodeFailed {
@@ -154,15 +164,6 @@ fn worker_count() -> usize {
         .clamp(2, 4)
 }
 
-struct SlideRequest {
-    path: PathBuf,
-    /// `None` uses the default slide size (and decodes animations); `Some` decodes a larger still for zoom.
-    max_px: Option<i32>,
-    /// High-priority requests (active slide and zoom re-decodes) run ahead of prefetches.
-    priority: bool,
-    generation: u64,
-}
-
 struct DateRequest {
     scan: u64,
     paths: Vec<PathBuf>,
@@ -173,7 +174,7 @@ struct DateRequest {
 pub struct Engine<I> {
     thumbnails: Arc<thumbnails::ThumbnailQueue>,
     slide_tx: Sender<SlideRequest>,
-    slide_gen: Arc<AtomicU64>,
+    slide_gens: Arc<Generations>,
     events_tx: Sender<Event<I>>,
     wakeup: Arc<dyn Fn() + Send + Sync>,
     /// Current folder contents in natural name order, shared by scanner and watcher.
@@ -194,7 +195,7 @@ impl<I: Send + 'static> Engine<I> {
         let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(wakeup);
         let (events_tx, events_rx) = channel::<Event<I>>();
         let scan = Arc::new(AtomicU64::new(0));
-        let slide_gen = Arc::new(AtomicU64::new(0));
+        let slide_gens = Arc::new(Generations::default());
         let (dates_tx, dates_rx) = channel();
         spawn_date_worker(
             dates_rx,
@@ -217,7 +218,7 @@ impl<I: Send + 'static> Engine<I> {
         let (slide_tx, slide_rx) = channel::<SlideRequest>();
         spawn_slide_worker(
             slide_rx,
-            Arc::clone(&slide_gen),
+            Arc::clone(&slide_gens),
             decoder,
             max_slide_px,
             events_tx.clone(),
@@ -228,7 +229,7 @@ impl<I: Send + 'static> Engine<I> {
             Engine {
                 thumbnails,
                 slide_tx,
-                slide_gen,
+                slide_gens,
                 events_tx,
                 wakeup,
                 files: Arc::new(Mutex::new(Vec::new())),
@@ -254,7 +255,7 @@ impl<I: Send + 'static> Engine<I> {
         changed
     }
 
-    /// Returns `true` if `event` belongs to a superseded scan or invalidated slide generation.
+    /// Returns `true` if `event` belongs to a superseded scan or its file changed since the decode.
     pub fn is_stale(&self, event: &Event<I>) -> bool {
         match event {
             Event::FilesInserted { scan, .. }
@@ -262,18 +263,22 @@ impl<I: Send + 'static> Engine<I> {
             | Event::FileChanged { scan, .. }
             | Event::FileDatesReady { scan, .. }
             | Event::ScanDone { scan, .. } => *scan != self.scan.load(Ordering::SeqCst),
-            Event::SlideReady { generation, .. }
-            | Event::SlideFramesReady { generation, .. }
-            | Event::DecodeFailed { generation, .. } => {
-                *generation != self.slide_gen.load(Ordering::Acquire)
+            Event::SlideReady {
+                path, generation, ..
+            }
+            | Event::SlideFramesReady {
+                path, generation, ..
+            }
+            | Event::DecodeFailed { path, generation } => {
+                *generation != self.slide_gens.of(path)
             }
             Event::Thumbnail { .. } => false,
         }
     }
 
-    /// Invalidate any in-flight or queued slide decodes (called after file edits/changes).
-    pub fn invalidate_slides(&self) {
-        self.slide_gen.fetch_add(1, Ordering::AcqRel);
+    /// Discard in-flight and queued slide decodes of files that changed on disk.
+    pub fn invalidate_slides(&self, paths: &[PathBuf]) {
+        self.slide_gens.bump(paths);
     }
 
     /// Scan `root` (recursively or single-level) and watch it for changes.
@@ -390,30 +395,25 @@ impl<I: Send + 'static> Engine<I> {
     }
 
     pub fn request_slide(&self, path: PathBuf) {
-        let _ = self.slide_tx.send(SlideRequest {
-            path,
-            max_px: None,
-            priority: true,
-            generation: self.slide_gen.load(Ordering::Acquire),
-        });
+        self.queue_slide(path, None, true);
     }
 
     pub fn prefetch_slide(&self, path: PathBuf) {
-        let _ = self.slide_tx.send(SlideRequest {
-            path,
-            max_px: None,
-            priority: false,
-            generation: self.slide_gen.load(Ordering::Acquire),
-        });
+        self.queue_slide(path, None, false);
     }
 
     /// Request a higher-resolution decode capped at `max_px` for a zoomed slide.
     pub fn request_slide_at(&self, path: PathBuf, max_px: i32) {
+        self.queue_slide(path, Some(max_px), true);
+    }
+
+    fn queue_slide(&self, path: PathBuf, max_px: Option<i32>, priority: bool) {
+        let generation = self.slide_gens.of(&path);
         let _ = self.slide_tx.send(SlideRequest {
             path,
-            max_px: Some(max_px),
-            priority: true,
-            generation: self.slide_gen.load(Ordering::Acquire),
+            max_px,
+            priority,
+            generation,
         });
     }
 }
@@ -514,82 +514,53 @@ fn spawn_thumbnail_worker<I: Send + 'static, D: ImageDecoder<Image = I>>(
 
 fn spawn_slide_worker<I: Send + 'static, D: ImageDecoder<Image = I>>(
     jobs: Receiver<SlideRequest>,
-    slide_gen: Arc<AtomicU64>,
+    generations: Arc<Generations>,
     decoder: Arc<D>,
     max_slide_px: i32,
     events_tx: Sender<Event<I>>,
     wakeup: Arc<dyn Fn() + Send + Sync>,
 ) {
     thread::spawn(move || {
-        let mut backlog = std::collections::VecDeque::<SlideRequest>::new();
+        let mut backlog = SlideBacklog::default();
         loop {
             if backlog.is_empty() {
                 let Ok(first) = jobs.recv() else { return };
-                backlog.push_back(first);
+                backlog.push(first);
             }
-            // Coalesce burst slide requests (e.g. rapid scrubbing): keep the newest
-            // request for any duplicate path, prioritize active/zoom decodes ahead of
-            // prefetches, and cap prefetch backlog to the latest 3.
-            while let Ok(req) = jobs.try_recv() {
-                backlog.retain(|queued| queued.path != req.path);
-                if req.priority {
-                    // Place newest active/zoom request ahead of queued prefetches.
-                    let insert_at = backlog.iter().take_while(|q| q.priority).count();
-                    backlog.insert(insert_at, req);
-                } else {
-                    backlog.push_back(req);
-                }
+            while let Ok(request) = jobs.try_recv() {
+                backlog.push(request);
             }
-            let current_gen = slide_gen.load(Ordering::Acquire);
-            backlog.retain(|req| req.generation == current_gen);
-            while backlog.len() > 3 {
-                if let Some(pos) = backlog.iter().rposition(|q| !q.priority) {
-                    backlog.remove(pos);
-                } else {
-                    backlog.pop_front();
-                }
-            }
-            let Some(job) = backlog.pop_front() else {
+            let Some(SlideRequest {
+                path,
+                max_px,
+                generation,
+                ..
+            }) = backlog.next(&generations)
+            else {
                 continue;
             };
-            if job.generation != slide_gen.load(Ordering::Acquire) {
-                continue;
-            }
-            let generation = job.generation;
-            let event = match job {
-                SlideRequest {
+            // A zoom re-decode is always a still.
+            let frames = match max_px {
+                Some(_) => None,
+                None => decoder.decode_frames(&path),
+            };
+            let event = if let Some(frames) = frames {
+                Event::SlideFramesReady {
+                    natural: decoder.dimensions(&path),
                     path,
-                    max_px: Some(max_px),
-                    ..
-                } => match decoder.decode(&path, max_px) {
-                    Some(image) => Event::SlideReady {
-                        path,
-                        image,
-                        generation,
-                    },
-                    None => Event::DecodeFailed { path, generation },
-                },
-                SlideRequest {
-                    path, max_px: None, ..
-                } => match decoder.decode_frames(&path) {
-                    Some(frames) => Event::SlideFramesReady {
-                        path,
-                        frames,
-                        generation,
-                    },
-                    None => match decoder.decode(&path, max_slide_px) {
-                        Some(image) => Event::SlideReady {
-                            path,
-                            image,
-                            generation,
-                        },
-                        None => Event::DecodeFailed { path, generation },
-                    },
-                },
+                    frames,
+                    generation,
+                }
+            } else if let Some(image) = decoder.decode(&path, max_px.unwrap_or(max_slide_px)) {
+                Event::SlideReady {
+                    natural: decoder.dimensions(&path),
+                    path,
+                    image,
+                    generation,
+                }
+            } else {
+                Event::DecodeFailed { path, generation }
             };
-            if generation != slide_gen.load(Ordering::Acquire) {
-                continue;
-            }
             if events_tx.send(event).is_err() {
                 return;
             }
@@ -882,5 +853,54 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Blocks in `decode` until told to go on.
+    struct SlowSlides {
+        started: Sender<()>,
+        resume: Mutex<Receiver<()>>,
+    }
+
+    impl ImageDecoder for SlowSlides {
+        type Image = ();
+        fn decode(&self, _path: &Path, _max_px: i32) -> Option<()> {
+            self.started.send(()).unwrap();
+            self.resume.lock().unwrap().recv().unwrap();
+            Some(())
+        }
+        fn dimensions(&self, _path: &Path) -> Option<(i64, i64)> {
+            Some((30, 20))
+        }
+    }
+
+    #[test]
+    fn saving_one_file_keeps_another_slides_decode() {
+        let (started, decoding) = channel();
+        let (resume, waiting) = channel();
+        let decoder = SlowSlides {
+            started,
+            resume: Mutex::new(waiting),
+        };
+        let (engine, events) = Engine::start(decoder, 100, || {});
+        let (on_screen, rotated) = (PathBuf::from("b.jpg"), PathBuf::from("a.jpg"));
+        let decoded_during_change_to = |changed: &PathBuf| {
+            engine.request_slide(on_screen.clone());
+            decoding.recv_timeout(WAIT).unwrap();
+            engine.invalidate_slides(std::slice::from_ref(changed));
+            resume.send(()).unwrap();
+            events.recv_timeout(WAIT).unwrap()
+        };
+
+        let event = decoded_during_change_to(&rotated);
+        assert!(!engine.is_stale(&event));
+        assert!(matches!(
+            event,
+            Event::SlideReady {
+                natural: Some((30, 20)),
+                ..
+            }
+        ));
+        let event = decoded_during_change_to(&on_screen);
+        assert!(engine.is_stale(&event));
     }
 }

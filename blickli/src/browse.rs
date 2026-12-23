@@ -258,7 +258,8 @@ impl AppDelegate {
         // Sync grid width to the clip view so columns reflow; setFrameSize updates height.
         if let Some(grid) = self.ivars().grid.get() {
             let width = scroll.contentSize().width;
-            if (grid.frame().size.width - width).abs() > 0.5 {
+            // An empty grid is as tall as the pane, so height changes matter too.
+            if (grid.frame().size.width - width).abs() > 0.5 || grid.counts().0 == 0 {
                 grid.setFrameSize(CGSize::new(width, 0.0));
                 grid.setNeedsDisplay(true);
             }

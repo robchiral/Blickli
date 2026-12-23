@@ -153,6 +153,35 @@ impl Show {
         self.view.has_image()
             && self.displayed_path.as_deref() == self.playlist.current().map(PathBuf::as_path)
     }
+
+    /// Stop auto-advance and keep the controls from fading, for an edit or on close.
+    pub(crate) fn stop_timers(&mut self) {
+        for timer in [
+            self.timer.take(),
+            self.controls_timer.take(),
+            self.controls_fade_timer.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            timer.invalidate();
+        }
+    }
+
+    /// Whether a crop and an upscale were waiting for this slide to load; clears both.
+    fn take_waiting_edits(&mut self) -> (bool, bool) {
+        (
+            std::mem::take(&mut self.crop_when_ready),
+            std::mem::take(&mut self.upscale_when_ready),
+        )
+    }
+
+    /// Forget a zoom re-decode of `path` once its result is in.
+    fn settle_pending_decode(&mut self, path: &Path) {
+        if matches!(&self.pending_decode, Some((waiting, _)) if waiting == path) {
+            self.pending_decode = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -299,17 +328,9 @@ define_class!(
             }
             let mut last_slide = None;
             let show = self.ivars().show.borrow_mut().take();
-            if let Some(show) = show {
+            if let Some(mut show) = show {
                 last_slide = show.playlist.current().cloned();
-                if let Some(timer) = show.timer {
-                    timer.invalidate();
-                }
-                if let Some(timer) = show.controls_timer {
-                    timer.invalidate();
-                }
-                if let Some(timer) = show.controls_fade_timer {
-                    timer.invalidate();
-                }
+                show.stop_timers();
                 if let Some(timer) = show.flash_timer {
                     timer.invalidate();
                 }
@@ -543,10 +564,7 @@ define_class!(
 
         #[unsafe(method(prefsAutoAdvance:))]
         fn prefs_auto_advance(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(0);
+            let tag = popup_tag(sender, 0);
             self.set_auto_advance(prefs::seconds(tag));
         }
 
@@ -882,19 +900,13 @@ define_class!(
 
         #[unsafe(method(prefsUpscaleScale:))]
         fn prefs_upscale_scale(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(4);
+            let tag = popup_tag(sender, 4);
             self.set_upscale_scale(upscale::UpscaleScale::from_tag(tag));
         }
 
         #[unsafe(method(prefsUpscaleSaveMode:))]
         fn prefs_upscale_save_mode(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(0);
+            let tag = popup_tag(sender, 0);
             self.set_upscale_save_mode(upscale::UpscaleSaveMode::from_tag(tag));
         }
 
@@ -915,10 +927,7 @@ define_class!(
 
         #[unsafe(method(prefsCompressTarget:))]
         fn prefs_compress_target(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(compress::DEFAULT_TARGET_KB);
+            let tag = popup_tag(sender, compress::DEFAULT_TARGET_KB);
             let mut opts = self.ivars().compress_options.get();
             opts.target_kb = compress::normalize_target_kb(tag);
             self.set_compress_options(opts);
@@ -926,10 +935,7 @@ define_class!(
 
         #[unsafe(method(prefsCompressMaxDims:))]
         fn prefs_compress_max_dims(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(compress::MaxDimensions::default().tag());
+            let tag = popup_tag(sender, compress::MaxDimensions::default().tag());
             let mut opts = self.ivars().compress_options.get();
             opts.max_dims = compress::MaxDimensions::from_tag(tag);
             self.set_compress_options(opts);
@@ -937,10 +943,7 @@ define_class!(
 
         #[unsafe(method(prefsCompressFallback:))]
         fn prefs_compress_fallback(&self, sender: Option<&objc2::runtime::AnyObject>) {
-            let tag = sender
-                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSPopUpButton>())
-                .map(|p| p.selectedTag())
-                .unwrap_or(0);
+            let tag = popup_tag(sender, 0);
             let mut opts = self.ivars().compress_options.get();
             opts.fallback = compress::FallbackFormat::from_tag(tag);
             self.set_compress_options(opts);
@@ -987,6 +990,14 @@ impl AppDelegate {
         unsafe { msg_send![super(this), init] }
     }
 
+    fn take_waiting_edits(&self) -> (bool, bool) {
+        self.ivars()
+            .show
+            .borrow_mut()
+            .as_mut()
+            .map_or((false, false), Show::take_waiting_edits)
+    }
+
     fn handle_event(&self, event: Event<Img>) {
         if self.ivars().engine.get().unwrap().is_stale(&event) {
             return;
@@ -1029,7 +1040,7 @@ impl AppDelegate {
                 let order = self.ivars().sort_order.get();
                 grid.file_changed(&info, order, self.ivars().sort_desc.get());
                 let engine = self.ivars().engine.get().unwrap();
-                engine.invalidate_slides();
+                engine.invalidate_slides(std::slice::from_ref(&info.path));
                 if order.needs_file_dates() {
                     engine.request_file_dates(vec![info.path.clone()], order.needs_exif());
                 }
@@ -1082,10 +1093,15 @@ impl AppDelegate {
                     .unwrap()
                     .update_thumbnail(request, image);
             }
-            Event::SlideReady { path, image, .. } => {
+            Event::SlideReady {
+                path,
+                image,
+                natural,
+                ..
+            } => {
                 let cost = image_cost(&image);
                 let image = ns_image(&image);
-                let natural = Self::natural_size(&path);
+                let natural = natural_size(natural);
                 let display = {
                     let mut show = self.ivars().show.borrow_mut();
                     let Some(show) = show.as_mut() else { return };
@@ -1093,13 +1109,7 @@ impl AppDelegate {
                     let state = show.view_states.get(&path).copied();
                     // The file changed under the view: no zoom to keep.
                     let fresh = is_current && show.saving.redecode.remove(&path);
-                    if show
-                        .pending_decode
-                        .as_ref()
-                        .is_some_and(|(waiting, _)| *waiting == path)
-                    {
-                        show.pending_decode = None;
-                    }
+                    show.settle_pending_decode(&path);
                     let same_displayed = show.displayed_path.as_deref() == Some(path.as_path());
                     show.cache.insert(path.clone(), (image.clone(), natural), cost);
                     if is_current {
@@ -1131,16 +1141,7 @@ impl AppDelegate {
                         self.ensure_zoom_resolution();
                     }
                     self.update_overlay();
-                    let (crop, upscale) = {
-                        let mut show = self.ivars().show.borrow_mut();
-                        match show.as_mut() {
-                            Some(show) => (
-                                std::mem::take(&mut show.crop_when_ready),
-                                std::mem::take(&mut show.upscale_when_ready),
-                            ),
-                            None => (false, false),
-                        }
-                    };
+                    let (crop, upscale) = self.take_waiting_edits();
                     if crop {
                         self.start_crop();
                     } else if upscale {
@@ -1148,7 +1149,12 @@ impl AppDelegate {
                     }
                 }
             }
-            Event::SlideFramesReady { path, frames, .. } => {
+            Event::SlideFramesReady {
+                path,
+                frames,
+                natural,
+                ..
+            } => {
                 let display = {
                     let mut show = self.ivars().show.borrow_mut();
                     let Some(show) = show.as_mut() else { return };
@@ -1156,7 +1162,7 @@ impl AppDelegate {
                         show.saving.redecode.remove(&path);
                         let state = show.view_states.get(&path).copied();
                         let view = show.view.clone();
-                        show.displayed_path = Some(path.clone());
+                        show.displayed_path = Some(path);
                         Some((view, state))
                     } else {
                         None
@@ -1165,21 +1171,12 @@ impl AppDelegate {
                 if let Some((view, state)) = display {
                     let frames: Vec<_> =
                         frames.iter().map(|(img, d)| (ns_image(img), *d)).collect();
-                    view.show_frames(frames, Self::natural_size(&path));
+                    view.show_frames(frames, natural_size(natural));
                     if let Some(state) = state {
                         view.apply_state(state);
                     }
                     self.update_overlay();
-                    let (asked_crop, asked_upscale) = {
-                        let mut show = self.ivars().show.borrow_mut();
-                        match show.as_mut() {
-                            Some(show) => (
-                                std::mem::take(&mut show.crop_when_ready),
-                                std::mem::take(&mut show.upscale_when_ready),
-                            ),
-                            None => (false, false),
-                        }
-                    };
+                    let (asked_crop, asked_upscale) = self.take_waiting_edits();
                     if asked_crop {
                         self.flash_overlay("Animated images cannot be cropped");
                     } else if asked_upscale {
@@ -1192,16 +1189,9 @@ impl AppDelegate {
                     let mut show = self.ivars().show.borrow_mut();
                     match show.as_mut() {
                         Some(show) => {
-                            if show
-                                .pending_decode
-                                .as_ref()
-                                .is_some_and(|(waiting, _)| *waiting == path)
-                            {
-                                show.pending_decode = None;
-                            }
+                            show.settle_pending_decode(&path);
                             if show.playlist.current() == Some(&path) {
-                                show.crop_when_ready = false;
-                                show.upscale_when_ready = false;
+                                show.take_waiting_edits();
                                 show.displayed_path = None;
                                 Some(show.view.clone())
                             } else {
@@ -1225,8 +1215,21 @@ impl AppDelegate {
     }
 }
 
+/// The tag chosen in a Settings popup.
+fn popup_tag(sender: Option<&objc2::runtime::AnyObject>, default: isize) -> isize {
+    sender
+        .and_then(|sender| sender.downcast_ref::<objc2_app_kit::NSPopUpButton>())
+        .map_or(default, |popup| popup.selectedTag())
+}
+
 fn ns_image(image: &Img) -> Retained<NSImage> {
     NSImage::initWithCGImage_size(NSImage::alloc(), image, CGSize::new(0.0, 0.0))
+}
+
+/// Zoom percentages are relative to the file's own size, not the decode's.
+fn natural_size(dimensions: Option<(i64, i64)>) -> CGSize {
+    let (width, height) = dimensions.unwrap_or((0, 0));
+    CGSize::new(width as f64, height as f64)
 }
 
 fn image_cost(image: &Img) -> usize {

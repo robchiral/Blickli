@@ -651,7 +651,7 @@ impl AppDelegate {
     /// Invalidate cached decodes and refresh the grid/slide for files edited by the app.
     fn files_edited(&self, touched: &[PathBuf]) {
         if let Some(engine) = self.ivars().engine.get() {
-            engine.invalidate_slides();
+            engine.invalidate_slides(touched);
         }
         let mut seen: HashSet<&Path> = HashSet::with_capacity(touched.len());
         let unique: Vec<PathBuf> = touched

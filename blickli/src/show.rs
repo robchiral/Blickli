@@ -450,13 +450,6 @@ impl AppDelegate {
         engine.request_slide_at(path, max_px);
     }
 
-    /// The file's own pixel size, from its header.
-    pub(crate) fn natural_size(path: &std::path::Path) -> CGSize {
-        decoder::image_dimensions(path)
-            .map(|(w, h)| CGSize::new(w as f64, h as f64))
-            .unwrap_or(CGSize::new(0.0, 0.0))
-    }
-
     pub fn slide_state_changed(&self) {
         self.save_current_slide_state();
         self.ensure_zoom_resolution();
@@ -1005,15 +998,7 @@ impl AppDelegate {
                 return;
             }
             // Pause auto-advance and cancel idle control fade while cropping.
-            if let Some(timer) = show.timer.take() {
-                timer.invalidate();
-            }
-            if let Some(timer) = show.controls_timer.take() {
-                timer.invalidate();
-            }
-            if let Some(timer) = show.controls_fade_timer.take() {
-                timer.invalidate();
-            }
+            show.stop_timers();
             (show.view.clone(), show.overlay_box.clone())
         };
         // Inset the fitted image so handles stay clear of the title bar and control bar.
@@ -1148,15 +1133,7 @@ impl AppDelegate {
             let Some(path) = show.playlist.current().cloned() else {
                 return;
             };
-            if let Some(timer) = show.timer.take() {
-                timer.invalidate();
-            }
-            if let Some(timer) = show.controls_timer.take() {
-                timer.invalidate();
-            }
-            if let Some(timer) = show.controls_fade_timer.take() {
-                timer.invalidate();
-            }
+            show.stop_timers();
             path
         };
         let Some(model_path) = self.ensure_model_path() else {

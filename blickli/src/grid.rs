@@ -17,8 +17,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEvent, NSImage, NSMenu, NSMenuItem, NSPasteboardItem,
-    NSPasteboardTypeFileURL, NSView,
+    NSDraggingSource, NSEvent, NSFont, NSImage, NSImageSymbolConfiguration, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSPasteboardItem, NSPasteboardTypeFileURL, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -44,6 +44,24 @@ const DRAG_SLOP: f64 = 4.0;
 const LABEL_H: f64 = 16.0;
 const THUMB_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+type TextStyle = Retained<NSDictionary<NSString, objc2::runtime::AnyObject>>;
+
+/// Filename attributes on a plain tile, and on the highlight of a selected one.
+struct LabelStyles {
+    plain: TextStyle,
+    selected: TextStyle,
+    /// Selected while another window has the focus.
+    selected_inactive: TextStyle,
+}
+
+#[derive(Clone, Copy)]
+enum Arrow {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 struct CachedThumbnail {
     image: Retained<NSImage>,
     max_px: i32,
@@ -65,7 +83,9 @@ pub struct GridIvars {
     next_request: Cell<u64>,
     thumbnail_region: Cell<Option<(CellRange, i32)>>,
     scanning: Cell<bool>,
-    filename_style: OnceCell<Retained<NSDictionary<NSString, objc2::runtime::AnyObject>>>,
+    label_styles: OnceCell<LabelStyles>,
+    /// Drawn on tiles whose image could not be read.
+    failed_symbol: OnceCell<Option<Retained<NSImage>>>,
     /// Selected indices into `files`.
     selected: RefCell<BTreeSet<usize>>,
     focus: Cell<Option<usize>>,
@@ -134,42 +154,35 @@ define_class!(
             let files = self.ivars().files.borrow();
             self.request_visible_thumbnails(&files);
             if files.is_empty() {
-                let message = if self.ivars().scanning.get() {
-                    ns_string!("Loading…")
-                } else if self.filtering() {
-                    ns_string!("No matching images")
-                } else {
-                    ns_string!("No images")
-                };
-                let visible = self.visibleRect();
-                let label = CGRect::new(
-                    CGPoint::new(
-                        visible.origin.x,
-                        visible.origin.y + (visible.size.height * 0.42 - 12.0).max(24.0),
-                    ),
-                    CGSize::new(visible.size.width, 24.0),
-                );
-                self.draw_message(message, label);
+                self.draw_empty_state();
                 return;
             }
             let cells = self.cell_range(dirty, files.len(), 3.0);
             let selected = self.ivars().selected.borrow();
             let labels = self.ivars().labels.get();
             let mut thumbs = self.ivars().thumbs.borrow_mut();
-            let highlight = if self.window().is_some_and(|window| window.isKeyWindow()) {
-                NSColor::selectedContentBackgroundColor()
-            } else {
-                NSColor::unemphasizedSelectedContentBackgroundColor()
-            };
+            let failed = self.ivars().failed.borrow();
+            let styles = self.ivars().label_styles.get_or_init(label_styles);
+            let (highlight, selected_style) =
+                if self.window().is_some_and(|window| window.isKeyWindow()) {
+                    (NSColor::selectedContentBackgroundColor(), &styles.selected)
+                } else {
+                    (
+                        NSColor::unemphasizedSelectedContentBackgroundColor(),
+                        &styles.selected_inactive,
+                    )
+                };
             let placeholder = NSColor::quaternaryLabelColor();
 
             for index in cells.indices(files.len()) {
                 let cell = self.cell_rect(index, cells.columns);
-                if selected.contains(&index) {
+                let is_selected = selected.contains(&index);
+                if is_selected {
                     highlight.setFill();
+                    let label_h = if labels { LABEL_H } else { 0.0 };
                     let border = CGRect::new(
                         CGPoint::new(cell.origin.x - 3.0, cell.origin.y - 3.0),
-                        CGSize::new(cell.size.width + 6.0, cell.size.height + 6.0),
+                        CGSize::new(cell.size.width + 6.0, cell.size.height + label_h + 6.0),
                     );
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(border, 7.0, 7.0).fill();
                 }
@@ -179,6 +192,14 @@ define_class!(
                 } else {
                     placeholder.setFill();
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cell, 4.0, 4.0).fill();
+                    if failed.contains(path) {
+                        let symbol = self.ivars().failed_symbol.get_or_init(|| {
+                            symbol("exclamationmark.triangle", &NSColor::secondaryLabelColor())
+                        });
+                        if let Some(symbol) = symbol {
+                            draw_symbol(symbol, (cell.size.width * 0.25).min(40.0), centre(cell));
+                        }
+                    }
                 }
                 if labels {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -186,7 +207,8 @@ define_class!(
                         CGPoint::new(cell.origin.x, cell.origin.y + cell.size.height + 1.0),
                         CGSize::new(cell.size.width, LABEL_H - 2.0),
                     );
-                    self.draw_label(&NSString::from_str(&name), rect);
+                    let style = if is_selected { selected_style } else { &styles.plain };
+                    draw_text(&NSString::from_str(&name), rect, style);
                 }
             }
             if let Some((a, b)) = self.ivars().band.get() {
@@ -237,12 +259,7 @@ define_class!(
 
             self.ivars().pending_collapse.set(None);
             if shift {
-                let anchor = self.ivars().anchor.get().unwrap_or(index);
-                let (lo, hi) = (anchor.min(index), anchor.max(index));
-                let mut selected = self.ivars().selected.borrow_mut();
-                selected.clear();
-                selected.extend(lo..=hi);
-                self.ivars().focus.set(Some(index));
+                self.extend_selection(index);
             } else if cmd {
                 let mut selected = self.ivars().selected.borrow_mut();
                 if selected.remove(&index) {
@@ -261,13 +278,10 @@ define_class!(
                 };
                 if defer_collapse {
                     self.ivars().pending_collapse.set(Some(index));
+                    self.ivars().focus.set(Some(index));
                 } else {
-                    let mut selected = self.ivars().selected.borrow_mut();
-                    selected.clear();
-                    selected.insert(index);
-                    self.ivars().anchor.set(Some(index));
+                    self.select_only(index);
                 }
-                self.ivars().focus.set(Some(index));
             }
             self.ivars().press.set(Some(point));
             if self.ivars().pending_collapse.get().is_none() {
@@ -319,12 +333,7 @@ define_class!(
             self.ivars().press.set(None);
             if let Some(index) = self.ivars().pending_collapse.take() {
                 if index < self.ivars().files.borrow().len() {
-                    let mut selected = self.ivars().selected.borrow_mut();
-                    selected.clear();
-                    selected.insert(index);
-                    drop(selected);
-                    self.ivars().anchor.set(Some(index));
-                    self.ivars().focus.set(Some(index));
+                    self.select_only(index);
                     self.setNeedsDisplay(true);
                     self.notify_selection();
                 }
@@ -353,8 +362,8 @@ define_class!(
                 return;
             }
             let count = self.ivars().files.borrow().len();
-            let cols = self.columns(self.bounds().size.width) as i64;
-            let delta: i64 = match event.keyCode() {
+            let cols = self.columns(self.bounds().size.width);
+            let arrow = match event.keyCode() {
                 36 | 76 => {
                     // return / numpad enter
                     if self.ivars().focus.get().is_some()
@@ -371,10 +380,10 @@ define_class!(
                     }
                     return;
                 }
-                123 => -1,    // left
-                124 => 1,     // right
-                126 => -cols, // up
-                125 => cols,  // down
+                123 => Arrow::Left,
+                124 => Arrow::Right,
+                126 => Arrow::Up,
+                125 => Arrow::Down,
                 _ => {
                     let _: () = unsafe { msg_send![super(self), keyDown: event] };
                     return;
@@ -383,34 +392,47 @@ define_class!(
             if count == 0 {
                 return;
             }
+            let shift = event
+                .modifierFlags()
+                .contains(objc2_app_kit::NSEventModifierFlags::Shift);
             let next = match self.ivars().focus.get() {
-                Some(focus) => (focus as i64 + delta).clamp(0, count as i64 - 1) as usize,
+                Some(focus) => arrow_target(focus, count, cols, arrow),
                 None => 0,
             };
-            {
-                let mut selected = self.ivars().selected.borrow_mut();
-                selected.clear();
-                selected.insert(next);
+            if shift {
+                self.extend_selection(next);
+            } else {
+                self.select_only(next);
             }
-            self.ivars().focus.set(Some(next));
-            self.ivars().anchor.set(Some(next));
             self.setNeedsDisplay(true);
-            self.scrollRectToVisible(self.cell_rect(next, cols as usize));
+            self.scrollRectToVisible(self.cell_rect(next, cols));
             self.notify_selection();
         }
     }
 );
 
-fn filename_style() -> Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> {
+/// Where an arrow key lands. Up and down keep to their column and stop at the
+/// first and last rows; down onto a shorter last row lands on its last item.
+fn arrow_target(from: usize, count: usize, cols: usize, arrow: Arrow) -> usize {
+    let last = count.saturating_sub(1);
+    let from = from.min(last);
+    match arrow {
+        Arrow::Left => from.saturating_sub(1),
+        Arrow::Right => (from + 1).min(last),
+        Arrow::Up => from.checked_sub(cols).unwrap_or(from),
+        Arrow::Down if from / cols == last / cols => from,
+        Arrow::Down => (from + cols).min(last),
+    }
+}
+
+fn text_style(font: &NSFont, color: &NSColor, line_break: NSLineBreakMode) -> TextStyle {
     use objc2_app_kit::{
-        NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode,
-        NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSTextAlignment,
+        NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
+        NSParagraphStyleAttributeName, NSTextAlignment,
     };
-    let style = NSMutableParagraphStyle::new();
-    style.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-    style.setAlignment(NSTextAlignment::Center);
-    let font = NSFont::systemFontOfSize(11.0);
-    let color = NSColor::secondaryLabelColor();
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineBreakMode(line_break);
+    paragraph.setAlignment(NSTextAlignment::Center);
     unsafe {
         NSDictionary::from_slices(
             &[
@@ -421,9 +443,78 @@ fn filename_style() -> Retained<NSDictionary<NSString, objc2::runtime::AnyObject
             &[
                 font.as_ref() as &objc2::runtime::AnyObject,
                 color.as_ref(),
-                style.as_ref(),
+                paragraph.as_ref(),
             ],
         )
+    }
+}
+
+fn label_styles() -> LabelStyles {
+    let font = NSFont::systemFontOfSize(11.0);
+    let style = |color: &NSColor| text_style(&font, color, NSLineBreakMode::ByTruncatingMiddle);
+    LabelStyles {
+        plain: style(&NSColor::secondaryLabelColor()),
+        selected: style(&NSColor::alternateSelectedControlTextColor()),
+        selected_inactive: style(&NSColor::unemphasizedSelectedTextColor()),
+    }
+}
+
+fn draw_text(text: &NSString, rect: CGRect, style: &TextStyle) {
+    use objc2_app_kit::NSStringDrawing;
+    unsafe { text.drawInRect_withAttributes(rect, Some(style)) };
+}
+
+/// An SF Symbol in one color, sharp up to the sizes the grid draws.
+fn symbol(name: &str, color: &NSColor) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )?;
+    let size = NSImageSymbolConfiguration::configurationWithPointSize_weight(40.0, 0.0);
+    let tint = NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
+    image.imageWithSymbolConfiguration(&size.configurationByApplyingConfiguration(&tint))
+}
+
+fn draw_symbol(symbol: &NSImage, height: f64, centre: CGPoint) {
+    let size = symbol.size();
+    if size.height <= 0.0 {
+        return;
+    }
+    let width = size.width * height / size.height;
+    symbol.drawInRect(CGRect::new(
+        CGPoint::new(centre.x - width / 2.0, centre.y - height / 2.0),
+        CGSize::new(width, height),
+    ));
+}
+
+fn centre(rect: CGRect) -> CGPoint {
+    CGPoint::new(
+        rect.origin.x + rect.size.width / 2.0,
+        rect.origin.y + rect.size.height / 2.0,
+    )
+}
+
+/// A symbol, a title and a hint, centred a little above the middle of `area`.
+fn draw_placeholder(area: CGRect, symbol_name: &str, title: &NSString, hint: Option<&NSString>) {
+    let middle = area.origin.x + area.size.width / 2.0;
+    let top = area.origin.y + (area.size.height * 0.42 - 52.0).max(16.0);
+    let row = |y: f64, height: f64| {
+        CGRect::new(
+            CGPoint::new(area.origin.x, top + y),
+            CGSize::new(area.size.width, height),
+        )
+    };
+    if let Some(symbol) = symbol(symbol_name, &NSColor::tertiaryLabelColor()) {
+        draw_symbol(&symbol, 40.0, CGPoint::new(middle, top + 20.0));
+    }
+    let wrap = NSLineBreakMode::ByWordWrapping;
+    let title_font = NSFont::systemFontOfSize_weight(15.0, 0.23);
+    let title_style = text_style(&title_font, &NSColor::secondaryLabelColor(), wrap);
+    draw_text(title, row(54.0, 22.0), &title_style);
+    if let Some(hint) = hint {
+        let hint_font = NSFont::systemFontOfSize(12.0);
+        let hint_style = text_style(&hint_font, &NSColor::tertiaryLabelColor(), wrap);
+        draw_text(hint, row(78.0, 36.0), &hint_style);
     }
 }
 
@@ -521,7 +612,8 @@ impl GridView {
             next_request: Cell::new(0),
             thumbnail_region: Cell::new(None),
             scanning: Cell::new(false),
-            filename_style: OnceCell::new(),
+            label_styles: OnceCell::new(),
+            failed_symbol: OnceCell::new(),
             selected: RefCell::new(BTreeSet::new()),
             focus: Cell::new(None),
             anchor: Cell::new(None),
@@ -534,37 +626,45 @@ impl GridView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    /// A larger line for an empty grid.
-    fn draw_message(&self, text: &NSString, rect: CGRect) {
-        use objc2_app_kit::{
-            NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
-            NSParagraphStyleAttributeName, NSStringDrawing, NSTextAlignment,
-        };
-        let style = NSMutableParagraphStyle::new();
-        style.setAlignment(NSTextAlignment::Center);
-        let font = NSFont::systemFontOfSize_weight(15.0, 0.0);
-        let color = NSColor::tertiaryLabelColor();
-        let attributes = unsafe {
-            NSDictionary::from_slices(
-                &[
-                    NSFontAttributeName,
-                    NSForegroundColorAttributeName,
-                    NSParagraphStyleAttributeName,
-                ],
-                &[
-                    font.as_ref() as &objc2::runtime::AnyObject,
-                    color.as_ref(),
-                    style.as_ref(),
-                ],
-            )
-        };
-        unsafe { text.drawInRect_withAttributes(rect, Some(&attributes)) };
+    fn draw_empty_state(&self) {
+        let area = self.visibleRect();
+        if self.ivars().scanning.get() {
+            draw_placeholder(area, "photo.on.rectangle", ns_string!("Loading…"), None);
+        } else if self.filtering() {
+            draw_placeholder(
+                area,
+                "magnifyingglass",
+                ns_string!("No matching images"),
+                Some(ns_string!("Press Esc to clear the filter.")),
+            );
+        } else {
+            draw_placeholder(
+                area,
+                "photo.on.rectangle",
+                ns_string!("No images"),
+                Some(ns_string!(
+                    "Choose a folder in the sidebar or with File › Open Folder…"
+                )),
+            );
+        }
     }
 
-    fn draw_label(&self, text: &NSString, rect: CGRect) {
-        use objc2_app_kit::NSStringDrawing;
-        let style = self.ivars().filename_style.get_or_init(filename_style);
-        unsafe { text.drawInRect_withAttributes(rect, Some(style)) };
+    fn select_only(&self, index: usize) {
+        {
+            let mut selected = self.ivars().selected.borrow_mut();
+            selected.clear();
+            selected.insert(index);
+        }
+        self.ivars().focus.set(Some(index));
+        self.ivars().anchor.set(Some(index));
+    }
+
+    /// Select everything between the anchor and `index`, as ⇧-click and ⇧-arrows do.
+    fn extend_selection(&self, index: usize) {
+        let anchor = self.ivars().anchor.get().unwrap_or(index);
+        self.ivars().anchor.set(Some(anchor));
+        *self.ivars().selected.borrow_mut() = (anchor.min(index)..=anchor.max(index)).collect();
+        self.ivars().focus.set(Some(index));
     }
 
     fn cell_range(&self, rect: CGRect, count: usize, margin: f64) -> CellRange {
@@ -943,6 +1043,13 @@ impl GridView {
 
     fn content_height(&self, width: f64) -> f64 {
         let count = self.ivars().files.borrow().len();
+        if count == 0 {
+            // Fill the pane so the empty state has room and sits in its middle.
+            if let Some(scroll) = self.enclosingScrollView() {
+                let insets = scroll.contentInsets();
+                return (scroll.contentSize().height - insets.top - insets.bottom).max(0.0);
+            }
+        }
         let cols = self.columns(width);
         let rows = count.div_ceil(cols).max(1);
         rows as f64 * self.row_pitch() + PAD
@@ -1066,7 +1173,10 @@ impl GridView {
             all.retain(|f| !going.contains(&f.path));
             before - all.len()
         };
-        if removed > 0 {
+        if removed == 0 {
+            return;
+        }
+        {
             let mut thumbs = self.ivars().thumbs.borrow_mut();
             let mut requested = self.ivars().requested.borrow_mut();
             let mut failed = self.ivars().failed.borrow_mut();
@@ -1075,9 +1185,6 @@ impl GridView {
                 requested.remove(path);
                 failed.remove(path);
             }
-        }
-        if removed == 0 {
-            return;
         }
         self.rebuild_visible();
         let selected = self.ivars().selected.borrow();
@@ -1098,13 +1205,7 @@ impl GridView {
     pub fn context_click(&self, index: usize) -> Retained<NSMenu> {
         let outside = !self.ivars().selected.borrow().contains(&index);
         if outside {
-            {
-                let mut selected = self.ivars().selected.borrow_mut();
-                selected.clear();
-                selected.insert(index);
-            }
-            self.ivars().anchor.set(Some(index));
-            self.ivars().focus.set(Some(index));
+            self.select_only(index);
             self.setNeedsDisplay(true);
             self.notify_selection();
         }
@@ -1261,13 +1362,7 @@ impl GridView {
             return;
         };
         let index = follower.min(count - 1);
-        {
-            let mut selected = self.ivars().selected.borrow_mut();
-            selected.clear();
-            selected.insert(index);
-        }
-        self.ivars().focus.set(Some(index));
-        self.ivars().anchor.set(Some(index));
+        self.select_only(index);
         let cols = self.columns(self.bounds().size.width);
         self.scrollRectToVisible(self.cell_rect(index, cols));
         self.setNeedsDisplay(true);
@@ -1411,6 +1506,7 @@ impl GridView {
         requested.remove(&request.path);
         drop(requested);
         let Some(image) = image else {
+            self.redraw_thumbnail(&request.path);
             self.ivars().failed.borrow_mut().insert(request.path);
             return;
         };
@@ -1495,7 +1591,8 @@ fn inserts_fit_in_order(all: &[Rc<FileInfo>], inserts: &[(usize, FileInfo)]) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        drag_operation, inserts_fit_in_order, thumbnail_pixel_size, tile_span, CellRange, FileInfo,
+        arrow_target, drag_operation, inserts_fit_in_order, thumbnail_pixel_size, tile_span, Arrow,
+        CellRange, FileInfo,
     };
     use objc2_app_kit::NSDragOperation;
     use std::path::PathBuf;
@@ -1533,6 +1630,21 @@ mod tests {
         // Inside the app the preference changes nothing.
         assert_eq!(drag_operation(false, true), both, "inside, preference on");
         assert_eq!(drag_operation(false, false), both, "inside, preference off");
+    }
+
+    #[test]
+    fn arrows_keep_to_their_column_and_stop_at_the_edges() {
+        // Rows of 4: 0–3, 4–7, 8–9.
+        let to = |from, arrow| arrow_target(from, 10, 4, arrow);
+        assert_eq!(to(6, Arrow::Up), 2);
+        assert_eq!(to(2, Arrow::Up), 2, "the first row stays put");
+        assert_eq!(to(1, Arrow::Down), 5);
+        assert_eq!(to(7, Arrow::Down), 9, "onto the short last row");
+        assert_eq!(to(8, Arrow::Down), 8, "the last row stays put");
+        assert_eq!(to(0, Arrow::Left), 0);
+        assert_eq!(to(4, Arrow::Left), 3);
+        assert_eq!(to(9, Arrow::Right), 9);
+        assert_eq!(arrow_target(20, 10, 4, Arrow::Right), 9, "a stale focus");
     }
 
     #[test]

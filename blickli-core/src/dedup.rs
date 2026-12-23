@@ -378,9 +378,9 @@ fn partial_file_hash(path: &Path, size: u64) -> io::Result<([u8; 32], bool)> {
     file.seek(SeekFrom::Start(size - PARTIAL_HASH_CHUNK))?;
     file.read_exact(&mut tail)?;
     let mut h = Sha256::new();
-    h.update(&head);
-    h.update(&tail);
-    h.update(&size.to_le_bytes());
+    h.update(head);
+    h.update(tail);
+    h.update(size.to_le_bytes());
     Ok((h.finalize().into(), false))
 }
 

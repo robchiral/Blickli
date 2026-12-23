@@ -12,6 +12,7 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSRect, NSString};
 
+use crate::bitmap;
 use crate::shortcuts::{Action, KeyCombo};
 use crate::slideshow::{ladder_step, scroll_deltas, ZOOM_LADDER};
 use crate::upscale::UpscaleScale;
@@ -554,11 +555,8 @@ impl CompareView {
     }
 
     fn upscaled_size(&self) -> CGSize {
-        let img = self.ivars().upscaled.borrow();
-        CGSize::new(
-            CGImage::width(Some(&*img)) as f64,
-            CGImage::height(Some(&*img)) as f64,
-        )
+        let (width, height) = bitmap::size(&self.ivars().upscaled.borrow());
+        CGSize::new(width as f64, height as f64)
     }
 
     fn canvas(&self) -> CGRect {
@@ -631,10 +629,7 @@ impl CompareView {
         let canvas = self.canvas();
         let original = self.ivars().original.borrow();
         let upscaled = self.ivars().upscaled.borrow();
-        let image_size = CGSize::new(
-            CGImage::width(Some(&*upscaled)) as f64,
-            CGImage::height(Some(&*upscaled)) as f64,
-        );
+        let image_size = self.upscaled_size();
         let peeking = self.ivars().peeking.get();
         let scale_text = format!("Upscaled {}", self.ivars().scale_label.get().label());
 

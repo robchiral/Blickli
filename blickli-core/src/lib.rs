@@ -17,6 +17,8 @@ pub mod orientation;
 pub mod playlist;
 mod scan;
 mod slides;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod thumbnails;
 pub mod transfer;
 
@@ -629,6 +631,7 @@ pub fn parse_exif_datetime(s: &str) -> Option<SystemTime> {
 mod tests {
     use super::*;
     use crate::order::file_cmp;
+    use crate::testing::TempDir;
     use std::time::UNIX_EPOCH;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -642,11 +645,9 @@ mod tests {
         }
     }
 
-    /// A fresh, empty folder holding `files` (relative paths).
-    fn folder(tag: &str, files: &[&str]) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("blickli-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+    /// A folder holding only `files` (relative paths).
+    fn folder(tag: &str, files: &[&str]) -> TempDir {
+        let root = TempDir::new(tag);
         for file in files {
             let path = root.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -725,7 +726,7 @@ mod tests {
 
         let (engine, events) = Engine::start(NoDecoder, 100, || {});
         for (recursive, expected) in [(true, &wanted[..]), (false, &wanted[..1])] {
-            engine.scan(root.clone(), recursive, package);
+            engine.scan(root.to_path_buf(), recursive, package);
             let expected: Vec<PathBuf> = expected.iter().map(|name| root.join(name)).collect();
             assert_eq!(listed(&engine, &events), expected);
         }
@@ -734,7 +735,6 @@ mod tests {
             assert_eq!(in_folder_scan(&root, &path, true, package), index < 3);
             assert_eq!(in_folder_scan(&root, &path, false, package), index == 0);
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -756,10 +756,9 @@ mod tests {
 
         let (engine, events) = Engine::start(NoDecoder, 100, || {});
         for _ in 0..3 {
-            engine.scan(root.clone(), true, |_| false);
+            engine.scan(root.to_path_buf(), true, |_| false);
             assert_eq!(listed(&engine, &events), expected);
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -785,7 +784,6 @@ mod tests {
             .map(|f| f.path.clone())
             .collect();
         assert_eq!(kept, expected);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -801,7 +799,6 @@ mod tests {
             listed(&engine, &events),
             [root.join("a.jpg"), root.join("c.jpg")]
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Blocks in `file_dates` until told to go on.
@@ -837,7 +834,7 @@ mod tests {
             resume: Mutex::new(waiting),
         };
         let (engine, events) = Engine::start(decoder, 100, || {});
-        engine.scan(root.clone(), true, |_| false);
+        engine.scan(root.to_path_buf(), true, |_| false);
         assert_eq!(listed(&engine, &events).len(), 1);
         assert!(reading.try_recv().is_err(), "no dates until asked");
 
@@ -852,7 +849,6 @@ mod tests {
                 break;
             }
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Blocks in `decode` until told to go on.

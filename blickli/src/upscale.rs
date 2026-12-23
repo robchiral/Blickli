@@ -5,11 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
-    CGColorSpace, CGImage, CGImageAlphaInfo,
-};
+use objc2_core_graphics::{CGColorSpace, CGImage, CGImageAlphaInfo};
 
+use crate::bitmap::{self, Bitmap};
 use crate::edit;
 
 /// Hard cap on upscaled pixel count (~64 MP) to avoid OOM aborts on huge inputs.
@@ -272,8 +270,7 @@ impl LoadedModel {
             return Err("cancelled".to_owned());
         }
         // Check output pixel cap before extracting and copying source pixels.
-        let src_w = CGImage::width(Some(source));
-        let src_h = CGImage::height(Some(source));
+        let (src_w, src_h) = bitmap::size(source);
         if src_w == 0 || src_h == 0 {
             return Err("image has zero size".to_owned());
         }
@@ -338,11 +335,11 @@ impl LoadedModel {
                 color_space,
                 |x, y| {
                     let s = (y * pred_w + x) * 3;
-                    (
+                    [
                         pred_rgb[s] * value_scale,
                         pred_rgb[s + 1] * value_scale,
                         pred_rgb[s + 2] * value_scale,
-                    )
+                    ]
                 },
             )?;
             return Ok(UpscaleResult {
@@ -446,11 +443,11 @@ impl LoadedModel {
                 let p = y * out_w + x;
                 let inv_w = accum_w[p].max(1e-6).recip() * value_scale;
                 let s = p * 3;
-                (
+                [
                     accum_rgb[s] * inv_w,
                     accum_rgb[s + 1] * inv_w,
                     accum_rgb[s + 2] * inv_w,
-                )
+                ]
             },
         )?;
 
@@ -473,8 +470,7 @@ pub fn image_for_scale(
     if target == native_scale || native_scale == 0 {
         return Ok(upscaled_native.clone());
     }
-    let src_w = CGImage::width(Some(upscaled_native));
-    let src_h = CGImage::height(Some(upscaled_native));
+    let (src_w, src_h) = bitmap::size(upscaled_native);
     let dst_w = ((src_w * target + native_scale / 2) / native_scale).max(1);
     let dst_h = ((src_h * target + native_scale / 2) / native_scale).max(1);
     edit::resize_cg(upscaled_native, dst_w, dst_h)
@@ -493,56 +489,26 @@ struct ExtractedImage {
 }
 
 fn extract_rgba(image: &CGImage) -> Result<ExtractedImage, String> {
-    let (context, actual_space, width, height, stride, has_alpha) =
-        edit::render_rgb_bitmap(image)?;
-    let ptr = CGBitmapContextGetData(Some(&context)) as *const u8;
-    if ptr.is_null() {
-        return Err("could not access image pixels".to_owned());
-    }
-    let raw = unsafe { std::slice::from_raw_parts(ptr, stride * height) };
-    let pixels = width * height;
-    let mut rgb = vec![0u8; pixels * 3];
+    let (width, height) = bitmap::size(image);
+    let bitmap = Bitmap::from_image(image).ok_or("could not access image pixels")?;
+    let mut rgb = Vec::with_capacity(width * height * 3);
     let mut alpha = None;
 
-    if has_alpha {
-        let mut alpha_plane = vec![255u8; pixels];
-        let mut any_transparent = false;
-        for y in 0..height {
-            let src_row = &raw[y * stride..y * stride + width * 4];
-            let dst_row = &mut rgb[y * width * 3..(y + 1) * width * 3];
-            let alpha_row = &mut alpha_plane[y * width..(y + 1) * width];
-            for ((src, dst), a_out) in src_row
-                .chunks_exact(4)
-                .zip(dst_row.chunks_exact_mut(3))
-                .zip(alpha_row.iter_mut())
-            {
-                let a = src[3];
-                *a_out = a;
-                if a == 255 {
-                    dst.copy_from_slice(&src[..3]);
-                } else if a == 0 {
-                    any_transparent = true;
-                    dst.copy_from_slice(&[0, 0, 0]);
-                } else {
-                    any_transparent = true;
-                    dst[0] = edit::unpremultiply_channel(src[0], a);
-                    dst[1] = edit::unpremultiply_channel(src[1], a);
-                    dst[2] = edit::unpremultiply_channel(src[2], a);
-                }
-            }
+    if bitmap::has_alpha_channel(image) {
+        let mut alpha_plane = Vec::with_capacity(width * height);
+        for px in bitmap.rows().flat_map(|row| row.chunks_exact(4)) {
+            let [r, g, b, a] = bitmap::unpremultiply(px);
+            rgb.extend_from_slice(&[r, g, b]);
+            alpha_plane.push(a);
         }
-        if any_transparent {
+        if alpha_plane.iter().any(|&a| a < 255) {
             // Fill fully transparent border pixels from adjacent opaque neighbors to prevent dark halos.
             bleed_transparent_edges(&mut rgb, &alpha_plane, width, height);
             alpha = Some(alpha_plane);
         }
     } else {
-        for y in 0..height {
-            let src_row = &raw[y * stride..y * stride + width * 4];
-            let dst_row = &mut rgb[y * width * 3..(y + 1) * width * 3];
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
-                dst.copy_from_slice(&src[..3]);
-            }
+        for px in bitmap.rows().flat_map(|row| row.chunks_exact(4)) {
+            rgb.extend_from_slice(&px[..3]);
         }
     }
 
@@ -551,7 +517,7 @@ fn extract_rgba(image: &CGImage) -> Result<ExtractedImage, String> {
         height,
         rgb,
         alpha,
-        color_space: actual_space,
+        color_space: bitmap.space,
     })
 }
 
@@ -595,97 +561,32 @@ fn bleed_transparent_edges(rgb: &mut [u8], alpha: &[u8], width: usize, height: u
     }
 }
 
-#[cfg(test)]
-fn rgb_bytes_to_cgimage(
-    rgb: &[u8],
-    width: usize,
-    height: usize,
-    color_space: Option<&CGColorSpace>,
-) -> Result<CFRetained<CGImage>, String> {
-    let space = color_space.map(|s| {
-        // SAFETY: `s` is a valid borrowed CoreGraphics color space for the duration of this call.
-        unsafe { CFRetained::retain(std::ptr::NonNull::from(s)) }
-    });
-    let (context, _) = edit::make_bitmap_context(
-        width,
-        height,
-        width * 4,
-        space,
-        CGImageAlphaInfo::NoneSkipLast,
-    )
-    .ok_or("not enough memory for tile bitmap")?;
-    let stride = CGBitmapContextGetBytesPerRow(Some(&context));
-    let ptr = CGBitmapContextGetData(Some(&context)) as *mut u8;
-    if ptr.is_null() || stride < width * 4 {
-        return Err("could not access tile bitmap".to_owned());
-    }
-    let dst = unsafe { std::slice::from_raw_parts_mut(ptr, stride * height) };
-    for y in 0..height {
-        let dst_row = &mut dst[y * stride..y * stride + width * 4];
-        for x in 0..width {
-            let s = (y * width + x) * 3;
-            let d = x * 4;
-            dst_row[d] = rgb[s];
-            dst_row[d + 1] = rgb[s + 1];
-            dst_row[d + 2] = rgb[s + 2];
-            dst_row[d + 3] = 255;
-        }
-    }
-    CGBitmapContextCreateImage(Some(&context))
-        .ok_or_else(|| "could not create tile image".to_owned())
-}
-
+/// Build an image from RGB samples in `0.0..=1.0` and an optional straight alpha plane.
 fn build_cg_image_with(
     width: usize,
     height: usize,
     alpha: Option<&[u8]>,
     color_space: Option<CFRetained<CGColorSpace>>,
-    mut sample_rgb: impl FnMut(usize, usize) -> (f32, f32, f32),
+    sample_rgb: impl Fn(usize, usize) -> [f32; 3],
 ) -> Result<CFRetained<CGImage>, String> {
     let info = if alpha.is_some() {
         CGImageAlphaInfo::PremultipliedLast
     } else {
         CGImageAlphaInfo::NoneSkipLast
     };
-    let req_bpr = width.checked_mul(4).ok_or("upscaled image is too large")?;
-    let (context, _) = edit::make_bitmap_context(width, height, req_bpr, color_space, info)
+    let mut bitmap = Bitmap::new(width, height, color_space, info)
         .ok_or("not enough memory for upscaled image")?;
-    let stride = CGBitmapContextGetBytesPerRow(Some(&context));
-    let ptr = CGBitmapContextGetData(Some(&context)) as *mut u8;
-    if ptr.is_null() || stride < req_bpr {
-        return Err("could not access upscaled bitmap".to_owned());
-    }
-    let dst = unsafe { std::slice::from_raw_parts_mut(ptr, stride * height) };
-
-    if let Some(alpha_plane) = alpha {
-        for y in 0..height {
-            let dst_row = &mut dst[y * stride..y * stride + width * 4];
-            let alpha_row = &alpha_plane[y * width..(y + 1) * width];
-            for (x, &a) in alpha_row.iter().enumerate() {
-                let (r, g, b) = sample_rgb(x, y);
-                let af = a as f32;
-                let d = x * 4;
-                dst_row[d] = (r.clamp(0.0, 1.0) * af + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 1] = (g.clamp(0.0, 1.0) * af + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 2] = (b.clamp(0.0, 1.0) * af + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 3] = a;
+    for (y, row) in bitmap.rows_mut().enumerate() {
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let a = alpha.map_or(255, |plane| plane[y * width + x]);
+            for (out, value) in px.iter_mut().zip(sample_rgb(x, y)) {
+                *out = (value.clamp(0.0, 1.0) * f32::from(a) + 0.5) as u8;
             }
-        }
-    } else {
-        for y in 0..height {
-            let dst_row = &mut dst[y * stride..y * stride + width * 4];
-            for x in 0..width {
-                let (r, g, b) = sample_rgb(x, y);
-                let d = x * 4;
-                dst_row[d] = (r.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[d + 3] = 255;
-            }
+            px[3] = a;
         }
     }
-
-    CGBitmapContextCreateImage(Some(&context))
+    bitmap
+        .image()
         .ok_or_else(|| "could not finalize upscaled image".to_owned())
 }
 
@@ -857,6 +758,7 @@ fn blend_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{opaque_image, pixels, TempDir};
 
     #[test]
     fn tile_starts_cover_any_extent_with_overlap() {
@@ -932,8 +834,7 @@ mod tests {
 
     #[test]
     fn find_model_prefers_swinir_aimodel_and_ignores_other_formats() {
-        let dir = std::env::temp_dir().join(format!("blickli-models-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TempDir::new("models");
         std::fs::create_dir_all(dir.join("RealESRGAN-x4plus.mlpackage")).unwrap();
         assert!(find_model(&dir).is_err());
 
@@ -948,16 +849,13 @@ mod tests {
             find_model(&dir).unwrap().file_name().unwrap(),
             "swinir-l-real-x4-128-float16.aimodel"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn half_scale_downsamples_cleanly() {
-        let rgb = [120u8, 180, 60].repeat(16 * 12);
-        let img = rgb_bytes_to_cgimage(&rgb, 16, 12, None).unwrap();
+        let img = opaque_image(&pixels(16, 12, |_, _| [120, 180, 60, 255]));
         let half = image_for_scale(&img, 4, UpscaleScale::X2).unwrap();
-        assert_eq!(CGImage::width(Some(&half)), 8);
-        assert_eq!(CGImage::height(Some(&half)), 6);
+        assert_eq!(bitmap::size(&half), (8, 6));
         let extracted = extract_rgba(&half).unwrap();
         assert_eq!(&extracted.rgb[0..3], &[120, 180, 60]);
     }
@@ -973,16 +871,10 @@ mod tests {
 
         // 160x120 exercises 2x1 overlapping 128x128 tiles + feather blending + edge padding.
         let (w, h) = (160, 120);
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 3;
-                rgb[i] = ((x * 255) / w) as u8;
-                rgb[i + 1] = ((y * 255) / h) as u8;
-                rgb[i + 2] = if (x / 16 + y / 16) % 2 == 0 { 200 } else { 40 };
-            }
-        }
-        let src = rgb_bytes_to_cgimage(&rgb, w, h, None).unwrap();
+        let src = opaque_image(&pixels(w, h, |x, y| {
+            let blue = if (x / 16 + y / 16) % 2 == 0 { 200 } else { 40 };
+            [((x * 255) / w) as u8, ((y * 255) / h) as u8, blue, 255]
+        }));
         let cancel = AtomicBool::new(false);
         let mut tiles_seen = 0usize;
         let t1 = std::time::Instant::now();
@@ -995,17 +887,13 @@ mod tests {
             .expect("SwinIR-L inference succeeds");
         let run_ms = t1.elapsed().as_millis();
         println!(
-            "SwinIR-L ({}) load={load_ms}ms, 160x120->{}x{} ({tiles_seen} tiles) in {run_ms}ms",
+            "SwinIR-L ({}) load={load_ms}ms, {tiles_seen} tiles in {run_ms}ms",
             model_path.file_name().unwrap().to_string_lossy(),
-            CGImage::width(Some(&res.upscaled_native)),
-            CGImage::height(Some(&res.upscaled_native)),
         );
         assert_eq!(res.native_scale, 4);
-        assert_eq!(CGImage::width(Some(&res.upscaled_native)), 640);
-        assert_eq!(CGImage::height(Some(&res.upscaled_native)), 480);
+        assert_eq!(bitmap::size(&res.upscaled_native), (640, 480));
         let half = image_for_scale(&res.upscaled_native, res.native_scale, UpscaleScale::X2).unwrap();
-        assert_eq!(CGImage::width(Some(&half)), 320);
-        assert_eq!(CGImage::height(Some(&half)), 240);
+        assert_eq!(bitmap::size(&half), (320, 240));
         // Verify non-blank RGB output roughly matches the gradient.
         let out = extract_rgba(&res.upscaled_native).unwrap();
         let tl = &out.rgb[(8 * 640 + 8) * 3..(8 * 640 + 8) * 3 + 3];

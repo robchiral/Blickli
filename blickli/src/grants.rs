@@ -229,14 +229,14 @@ impl AppDelegate {
 #[cfg(test)]
 mod tests {
     use super::{is_covered, same_volume};
+    use crate::testing::TempDir;
     use std::path::Path;
 
     #[test]
     fn coverage_respects_volume_boundaries() {
-        let root = std::env::temp_dir().join(format!("blickli-grants-{}", std::process::id()));
+        let root = TempDir::new("grants");
         let child = root.join("sub");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&child).unwrap();
 
         assert!(is_covered(&root, &root));
         assert!(is_covered(&root, &child));
@@ -245,7 +245,5 @@ mod tests {
         if !same_volume(Path::new("/"), &root) {
             assert!(!is_covered(Path::new("/"), &root));
         }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

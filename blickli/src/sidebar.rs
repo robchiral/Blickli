@@ -1219,42 +1219,25 @@ fn is_folder(entry: &std::fs::DirEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{drop_allowed, drop_transfer, has_subfolder, reorder, subfolders};
+    use crate::testing::TempDir;
     use blickli_core::transfer::Transfer;
     use std::path::{Path, PathBuf};
 
     #[test]
     fn a_folder_lands_where_it_was_dropped() {
-        let mut list = vec![
-            PathBuf::from("/a"),
-            PathBuf::from("/b"),
-            PathBuf::from("/c"),
-        ];
-        // A new folder takes the gap it was dropped in.
-        reorder(&mut list, Path::new("/new"), 1);
-        assert_eq!(list[1], PathBuf::from("/new"));
-        assert_eq!(list.len(), 4);
-        // Past the end it goes last, and never out of bounds.
-        reorder(&mut list, Path::new("/last"), 99);
-        assert_eq!(list.last().unwrap(), &PathBuf::from("/last"));
+        let reordered = |folder: &str, to: usize| {
+            let mut list = ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
+            reorder(&mut list, Path::new(folder), to);
+            list
+        };
+        let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        // A new folder takes the gap it was dropped in, and past the end it goes last.
+        assert_eq!(reordered("/new", 1), paths(&["/a", "/new", "/b", "/c"]));
+        assert_eq!(reordered("/new", 99), paths(&["/a", "/b", "/c", "/new"]));
         // A row moved down accounts for the gap it leaves behind.
-        let mut list = vec![
-            PathBuf::from("/a"),
-            PathBuf::from("/b"),
-            PathBuf::from("/c"),
-        ];
-        reorder(&mut list, Path::new("/a"), 2);
-        assert_eq!(
-            list,
-            vec![
-                PathBuf::from("/b"),
-                PathBuf::from("/a"),
-                PathBuf::from("/c")
-            ]
-        );
+        assert_eq!(reordered("/a", 2), paths(&["/b", "/a", "/c"]));
         // And moving up lands above the row it was dropped on.
-        reorder(&mut list, Path::new("/c"), 0);
-        assert_eq!(list[0], PathBuf::from("/c"));
-        assert_eq!(list.len(), 3);
+        assert_eq!(reordered("/c", 0), paths(&["/c", "/a", "/b"]));
     }
 
     #[test]
@@ -1274,10 +1257,9 @@ mod tests {
 
     #[test]
     fn subfolders_come_from_the_listing() {
-        let root = std::env::temp_dir().join(format!("blickli-sidebar-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("b")).unwrap();
-        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        let root = TempDir::new("sidebar");
+        std::fs::create_dir(root.join("b")).unwrap();
+        std::fs::create_dir(root.join(".hidden")).unwrap();
         std::fs::write(root.join("a.txt"), "").unwrap();
         std::os::unix::fs::symlink(root.join("b"), root.join("link")).unwrap();
         std::os::unix::fs::symlink(root.join("a.txt"), root.join("file-link")).unwrap();
@@ -1292,7 +1274,6 @@ mod tests {
         assert_eq!(has_subfolder(&root.join("b")), Some(false));
         assert_eq!(has_subfolder(&root.join("missing")), None);
         assert_eq!(subfolders(&root.join("missing")), None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -42,3 +42,6 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 png = "0.17"
 webp = { version = "0.3", default-features = false }
 dispatch2 = "0.3"
+
+[dev-dependencies]
+blickli-core = { path = "../blickli-core", features = ["testing"] }

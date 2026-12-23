@@ -16,8 +16,9 @@ use super::*;
 use crate::compress::{self, BatchProgress, BatchResult, CompressOptions};
 use crate::compress_ui::{self, CompressScope};
 use crate::dedup::{self, DedupMode, DedupPhase, DedupProgress, DedupResult};
-use crate::dedup_ui::{self, DedupReviewController, DedupScanRequest, DedupScope, FolderScope};
+use crate::dedup_ui::{self, DedupReviewController, DedupScanRequest, DedupScope};
 use crate::edit::{self, CropRect, Cropped};
+use crate::options_dialog::FolderScope;
 use crate::upscale::{self, LoadedModel, Progress as UpscaleProgress, UpscaleSaveMode, UpscaleScale};
 
 pub(crate) enum EditJob {
@@ -1250,14 +1251,14 @@ impl AppDelegate {
             let Some(path) = current else { return };
             // Flush any pending slide rotation before reading from disk.
             self.save_slide_rotation_now(&path);
-            self.run_compress_dialog(&CompressScope::Selection(vec![path]));
+            self.run_compress_dialog(CompressScope::Selection(vec![path]));
             self.update_overlay();
             return;
         }
 
         let selected = self.action_targets();
         if !selected.is_empty() {
-            self.run_compress_dialog(&CompressScope::Selection(selected));
+            self.run_compress_dialog(CompressScope::Selection(selected));
         } else if let Some((root, recursive)) = self.current_scan() {
             self.compress_folder(root, recursive);
         }
@@ -1273,16 +1274,16 @@ impl AppDelegate {
         }
     }
 
-    /// Reuse the grid's already-scanned inventory when acting on the active folder.
-    fn preloaded_grid_sizes(&self, root: &Path, recursive: bool) -> Option<Vec<(PathBuf, u64)>> {
-        if self.current_scan().as_ref().is_some_and(|(r, rec)| r == root && *rec == recursive) {
-            self.ivars()
-                .grid
-                .get()
-                .filter(|grid| !grid.scanning())
-                .map(|grid| grid.file_sizes())
-        } else {
-            None
+    /// `root` for an options dialog, with the grid's listing if it shows that folder.
+    fn folder_scope(&self, root: PathBuf, initial_recursive: bool) -> FolderScope {
+        let shown = self
+            .current_scan()
+            .is_some_and(|(folder, recursive)| folder == root && recursive == initial_recursive);
+        let grid = self.ivars().grid.get().filter(|grid| shown && !grid.scanning());
+        FolderScope {
+            root,
+            initial_recursive,
+            preloaded: grid.map(|grid| grid.file_sizes()),
         }
     }
 
@@ -1295,15 +1296,11 @@ impl AppDelegate {
             self.show_status_message("Cannot read selected folder");
             return;
         }
-        let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
-        self.run_compress_dialog(&CompressScope::Folder {
-            root,
-            initial_recursive,
-            preloaded,
-        });
+        let folder = self.folder_scope(root, initial_recursive);
+        self.run_compress_dialog(CompressScope::Folder(folder));
     }
 
-    fn run_compress_dialog(&self, scope: &CompressScope) {
+    fn run_compress_dialog(&self, scope: CompressScope) {
         let initial = self.ivars().compress_options.get();
         let Some((options, paths)) = compress_ui::run_dialog(self.mtm(), scope, initial) else {
             return;
@@ -1473,15 +1470,10 @@ impl AppDelegate {
         }
         let selected = self.action_targets();
         if selected.len() >= 2 {
-            let folder = self.current_scan().map(|(root, initial_recursive)| {
-                let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
-                FolderScope {
-                    root,
-                    initial_recursive,
-                    preloaded,
-                }
-            });
-            self.run_dedup_dialog(&DedupScope::Selection {
+            let folder = self
+                .current_scan()
+                .map(|(root, recursive)| self.folder_scope(root, recursive));
+            self.run_dedup_dialog(DedupScope::Selection {
                 paths: selected,
                 folder,
             });
@@ -1499,15 +1491,11 @@ impl AppDelegate {
             self.show_status_message("Cannot read selected folder");
             return;
         }
-        let preloaded = self.preloaded_grid_sizes(&root, initial_recursive);
-        self.run_dedup_dialog(&DedupScope::Folder(FolderScope {
-            root,
-            initial_recursive,
-            preloaded,
-        }));
+        let folder = self.folder_scope(root, initial_recursive);
+        self.run_dedup_dialog(DedupScope::Folder(folder));
     }
 
-    fn run_dedup_dialog(&self, scope: &DedupScope) {
+    fn run_dedup_dialog(&self, scope: DedupScope) {
         let initial = self.ivars().dedup_mode.get();
         let Some(DedupScanRequest { mode, files, root }) =
             dedup_ui::run_options_dialog(self.mtm(), scope, initial)

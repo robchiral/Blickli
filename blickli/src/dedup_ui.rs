@@ -26,21 +26,15 @@ use objc2_foundation::{
     NSRect, NSString, NSURL,
 };
 
+use crate::bitmap;
 use crate::dedup::{self, DedupMode, DedupResult, DuplicateGroup, MatchKind, MODE_PRESETS};
 use crate::info::{count_text, file_name};
+use crate::options_dialog::{FileList, FolderFiles, FolderScope, Form};
 use crate::{ns_image, AppDelegate};
 
 // ---------------------------------------------------------------------------
 // Start options dialog
 // ---------------------------------------------------------------------------
-
-type FileList = Vec<(PathBuf, u64)>;
-
-pub struct FolderScope {
-    pub root: PathBuf,
-    pub initial_recursive: bool,
-    pub preloaded: Option<FileList>,
-}
 
 pub enum DedupScope {
     Folder(FolderScope),
@@ -57,88 +51,16 @@ pub struct DedupScanRequest {
 }
 
 struct OptionsInventory {
-    selected: Option<FileList>,
-    flat: RefCell<Option<FileList>>,
-    recursive: RefCell<Option<FileList>>,
-    folder_root: Option<PathBuf>,
+    selected: FileList,
+    folder: Option<FolderFiles>,
 }
 
 impl OptionsInventory {
-    fn split_preloaded(scope: &FolderScope) -> (Option<FileList>, Option<FileList>) {
-        if scope.initial_recursive {
-            (None, scope.preloaded.clone())
-        } else {
-            (scope.preloaded.clone(), None)
+    fn active_files(&self, use_selection: bool, recursive: bool) -> &[(PathBuf, u64)] {
+        match &self.folder {
+            Some(folder) if !use_selection => folder.get(recursive),
+            _ => &self.selected,
         }
-    }
-
-    fn from_scope(scope: &DedupScope) -> Self {
-        match scope {
-            DedupScope::Folder(folder) => {
-                let (flat, recursive) = Self::split_preloaded(folder);
-                let inv = Self {
-                    selected: None,
-                    flat: RefCell::new(flat),
-                    recursive: RefCell::new(recursive),
-                    folder_root: Some(folder.root.clone()),
-                };
-                inv.ensure_folder_loaded(folder.initial_recursive);
-                inv
-            }
-            DedupScope::Selection { paths, folder } => {
-                let selected = dedup::inspect_paths(paths);
-                let (folder_root, flat, recursive) = match folder {
-                    Some(folder) => {
-                        let (fl, re) = Self::split_preloaded(folder);
-                        (Some(folder.root.clone()), fl, re)
-                    }
-                    None => (None, None, None),
-                };
-                Self {
-                    selected: Some(selected),
-                    flat: RefCell::new(flat),
-                    recursive: RefCell::new(recursive),
-                    folder_root,
-                }
-            }
-        }
-    }
-
-    fn ensure_folder_loaded(&self, recursive: bool) {
-        let Some(root) = &self.folder_root else {
-            return;
-        };
-        let slot = if recursive {
-            &self.recursive
-        } else {
-            &self.flat
-        };
-        if slot.borrow().is_none() {
-            let found = if recursive {
-                dedup::collect_folder_images(root, true, crate::sidebar::is_package)
-            } else if let Some(all) = self.recursive.borrow().as_ref() {
-                all.iter()
-                    .filter(|(p, _)| p.parent() == Some(root.as_path()))
-                    .cloned()
-                    .collect()
-            } else {
-                dedup::collect_folder_images(root, false, crate::sidebar::is_package)
-            };
-            *slot.borrow_mut() = Some(found);
-        }
-    }
-
-    fn active_files(&self, use_selection: bool, recursive: bool) -> Vec<(PathBuf, u64)> {
-        if use_selection {
-            return self.selected.clone().unwrap_or_default();
-        }
-        self.ensure_folder_loaded(recursive);
-        let slot = if recursive {
-            &self.recursive
-        } else {
-            &self.flat
-        };
-        slot.borrow().clone().unwrap_or_default()
     }
 }
 
@@ -250,43 +172,35 @@ impl DedupOptionsController {
 /// Returns `Some(DedupScanRequest)` when confirmed.
 pub fn run_options_dialog(
     mtm: MainThreadMarker,
-    scope: &DedupScope,
+    scope: DedupScope,
     initial_mode: DedupMode,
 ) -> Option<DedupScanRequest> {
-    const WIDTH: f64 = 400.0;
-    const POPUP_W: f64 = 248.0;
+    // With both a selection and a folder to scan, the dialog offers a choice.
+    let (selection, folder) = match scope {
+        DedupScope::Folder(folder) => (None, Some(folder)),
+        DedupScope::Selection { paths, folder } => (Some(paths), folder),
+    };
+    let folder_root = folder.as_ref().map(|folder| folder.root.clone());
+    let use_selection = selection.is_some();
+    let recursive = folder.as_ref().is_some_and(|folder| folder.initial_recursive);
+    let title = match &folder_root {
+        Some(root) if !use_selection => format!("Find Duplicates in “{}”", folder_label(root)),
+        _ => "Find Duplicates".to_owned(),
+    };
+    let inventory = OptionsInventory {
+        selected: dedup::inspect_paths(&selection.unwrap_or_default()),
+        folder: folder.map(|folder| FolderFiles::new(folder, |_| true)),
+    };
+    let selected_count = inventory.selected.len();
 
     let controller = DedupOptionsController::new(mtm);
-    let (has_selection_choice, initial_use_sel, initial_recursive, folder_root) = match scope {
-        DedupScope::Folder(FolderScope {
-            root,
-            initial_recursive,
-            ..
-        }) => (false, false, *initial_recursive, Some(root.clone())),
-        DedupScope::Selection { folder, .. } => match folder {
-            Some(FolderScope {
-                root,
-                initial_recursive,
-                ..
-            }) => (true, true, *initial_recursive, Some(root.clone())),
-            None => (false, true, false, None),
-        },
-    };
-    let inv = OptionsInventory::from_scope(scope);
-    let sel_count = inv.selected.as_ref().map_or(0, Vec::len);
-    let _ = controller.ivars().inventory.set(inv);
-    controller.ivars().use_selection.set(initial_use_sel);
-    controller.ivars().recursive.set(initial_recursive);
+    let _ = controller.ivars().inventory.set(inventory);
+    controller.ivars().use_selection.set(use_selection);
+    controller.ivars().recursive.set(recursive);
     controller.ivars().mode.set(initial_mode);
 
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    let title = match scope {
-        DedupScope::Folder(FolderScope { root, .. }) => {
-            format!("Find Duplicates in “{}”", folder_label(root))
-        }
-        DedupScope::Selection { .. } => "Find Duplicates".to_owned(),
-    };
     alert.setMessageText(&NSString::from_str(&title));
     alert.setInformativeText(ns_string!(
         "Finds identical and near-identical images, pre-selecting the highest-quality copy to keep. Nothing is removed until you review and confirm; removed copies go to Trash (⌘Z to undo)."
@@ -295,116 +209,47 @@ pub fn run_options_dialog(
     alert.addButtonWithTitle(ns_string!("Cancel"));
     let _ = controller.ivars().scan_button.set(scan_btn);
 
-    let has_folder = folder_root.is_some();
-    let height =
-        74.0 + if has_selection_choice { 32.0 } else { 0.0 } + if has_folder { 26.0 } else { 0.0 };
-    let accessory = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(CGPoint::new(0.0, 0.0), CGSize::new(WIDTH, height)),
-    );
-    let rect = |x, y, w, h| NSRect::new(CGPoint::new(x, y), CGSize::new(w, h));
-    let y = Cell::new(height);
-    let row = |h: f64, gap: f64| {
-        let top = y.get();
-        y.set(top - h - gap);
-        top - h
-    };
-
-    let summary = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-    summary.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, 0.23)));
-    summary.setTextColor(Some(&NSColor::labelColor()));
-    summary.setFrame(rect(0.0, row(28.0, 8.0), WIDTH, 28.0));
-    accessory.addSubview(&summary);
-    let _ = controller.ivars().summary_label.set(summary);
-
-    let make_popup = |caption: &str,
-                      action: objc2::runtime::Sel,
-                      entries: &[(&str, isize)],
-                      selected_tag: isize|
-     -> Retained<NSPopUpButton> {
-        let top = row(26.0, 6.0);
-        let label = NSTextField::labelWithString(&NSString::from_str(caption), mtm);
-        label.setFrame(rect(0.0, top + 4.0, WIDTH - POPUP_W - 8.0, 18.0));
-        accessory.addSubview(&label);
-
-        let popup = NSPopUpButton::new(mtm);
-        popup.setFrame(rect(WIDTH - POPUP_W, top, POPUP_W, 26.0));
-        for &(title, tag) in entries {
-            popup.addItemWithTitle(&NSString::from_str(title));
-            if let Some(item) = popup.lastItem() {
-                item.setTag(tag);
-            }
-        }
-        popup.selectItemWithTag(selected_tag);
-        unsafe {
-            popup.setTarget(Some(&*controller));
-            popup.setAction(Some(action));
-        }
-        accessory.addSubview(&popup);
-        popup
-    };
-
-    if has_selection_choice {
-        let sel_label = format!("Selected {} images", count_text(sel_count));
-        let folder_caption = folder_root.as_deref().map_or_else(
-            || "Current folder".to_owned(),
-            |r| format!("Folder “{}”", folder_label(r)),
-        );
-        let popup = make_popup(
-            "Scope",
-            sel!(scopeChanged:),
-            &[(sel_label.as_str(), 0), (folder_caption.as_str(), 1)],
-            0,
-        );
+    let scope_choice = folder_root.as_deref().filter(|_| use_selection);
+    let height = 74.0
+        + if scope_choice.is_some() { 32.0 } else { 0.0 }
+        + if folder_root.is_some() { 26.0 } else { 0.0 };
+    let form = Form::new(mtm, CGSize::new(400.0, height), 248.0, &controller);
+    let _ = controller.ivars().summary_label.set(form.summary(28.0));
+    if let Some(root) = scope_choice {
+        let selected = format!("Selected {} images", count_text(selected_count));
+        let folder = format!("Folder “{}”", folder_label(root));
+        let entries = [(selected.as_str(), 0), (folder.as_str(), 1)];
+        let popup = form.popup("Scope", sel!(scopeChanged:), &entries, 0);
         let _ = controller.ivars().scope_popup.set(popup);
     }
-
-    let mode_popup = make_popup(
+    let _ = controller.ivars().mode_popup.set(form.popup(
         "Match mode",
         sel!(modeChanged:),
         &MODE_PRESETS,
         initial_mode.tag(),
-    );
-    let _ = controller.ivars().mode_popup.set(mode_popup);
-
-    if has_folder {
-        let check = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                ns_string!("Include subfolders"),
-                Some(&*controller),
-                Some(sel!(subfoldersToggled:)),
-                mtm,
-            )
-        };
-        check.setState(isize::from(initial_recursive));
-        check.setEnabled(!initial_use_sel);
-        check.sizeToFit();
-        let top = row(22.0, 2.0);
-        check.setFrame(rect(WIDTH - POPUP_W, top, check.frame().size.width, 22.0));
-        accessory.addSubview(&check);
+    ));
+    if folder_root.is_some() {
+        let check = form.subfolders_checkbox(sel!(subfoldersToggled:), recursive);
+        check.setEnabled(!use_selection);
         let _ = controller.ivars().subfolders_check.set(check);
     }
 
     controller.refresh_summary();
-    alert.setAccessoryView(Some(&accessory));
+    alert.setAccessoryView(Some(&form.view));
 
     if alert.runModal() != NSAlertFirstButtonReturn {
         return None;
     }
 
-    let use_sel = controller.ivars().use_selection.get();
+    let use_selection = controller.ivars().use_selection.get();
     let recursive = controller.ivars().recursive.get();
-    let mode = controller.ivars().mode.get();
-    let files = controller
-        .ivars()
-        .inventory
-        .get()?
-        .active_files(use_sel, recursive);
-    if files.len() < 2 {
-        return None;
-    }
-    let root = if use_sel { None } else { folder_root };
-    Some(DedupScanRequest { mode, files, root })
+    let inventory = controller.ivars().inventory.get()?;
+    let files = inventory.active_files(use_selection, recursive).to_vec();
+    (files.len() >= 2).then(|| DedupScanRequest {
+        mode: controller.ivars().mode.get(),
+        files,
+        root: folder_root.filter(|_| !use_selection),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -572,8 +417,8 @@ fn draw_side_pane(cg: &CGContext, rect: CGRect, side: &CompareSide) {
 }
 
 fn draw_aspect_fit(cg: &CGContext, rect: CGRect, image: &CGImage) {
-    let iw = CGImage::width(Some(image)) as f64;
-    let ih = CGImage::height(Some(image)) as f64;
+    let (iw, ih) = bitmap::size(image);
+    let (iw, ih) = (iw as f64, ih as f64);
     if iw <= 0.0 || ih <= 0.0 || rect.size.width <= 0.0 || rect.size.height <= 0.0 {
         return;
     }

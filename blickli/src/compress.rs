@@ -5,6 +5,7 @@
 //! via Trash for undo.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -13,17 +14,16 @@ use std::sync::Mutex;
 use blickli_core::history::Edit;
 use blickli_core::Orientation;
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CGPoint,
-    CGRect, CGSize, CFURL,
+    CFBoolean, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpace, CGColorSpaceModel, CGContext,
-    CGImage, CGImageAlphaInfo,
+    CGColorSpace, CGColorSpaceModel, CGImage, CGImageAlphaInfo, CGInterpolationQuality,
 };
 use objc2_image_io::{
     kCGImagePropertyIsIndexed, kCGImagePropertyOrientation, CGImageDestination, CGImageSource,
 };
 
+use crate::bitmap::{self, Bitmap};
 use crate::edit;
 
 const SUPPORTED_EXTS: &[&str] = &[
@@ -39,8 +39,8 @@ const HEIC_TARGET_Q: f64 = 0.85;
 const HEIC_FLOOR_Q: f64 = 0.75;
 const AVIF_TARGET_Q: f64 = 0.85;
 const AVIF_FLOOR_Q: f64 = 0.75;
-const WEBP_TARGET_Q: f32 = 85.0;
-const WEBP_FLOOR_Q: f32 = 75.0;
+const WEBP_TARGET_Q: f64 = 85.0;
+const WEBP_FLOOR_Q: f64 = 75.0;
 
 const PHOTO_COLOR_THRESHOLD: usize = 4096;
 const PHOTO_SAMPLE_TARGET: usize = 16_384;
@@ -184,20 +184,6 @@ pub fn inspect_paths(paths: &[PathBuf]) -> Vec<(PathBuf, u64)> {
             let meta = std::fs::symlink_metadata(path).ok()?;
             meta.is_file().then(|| (path.clone(), meta.len()))
         })
-        .collect()
-}
-
-/// Collect supported images in `root` (and subfolders when `recursive` is true)
-/// using `blickli-core`'s bulk directory reader, skipping hidden entries, symlinks,
-/// and macOS bundle packages.
-pub fn collect_folder_candidates(
-    root: &Path,
-    recursive: bool,
-    is_package: fn(&Path) -> bool,
-) -> Vec<(PathBuf, u64)> {
-    blickli_core::collect_images(root, recursive, is_package)
-        .into_iter()
-        .filter(|(path, _)| is_supported_path(path))
         .collect()
 }
 
@@ -377,9 +363,20 @@ fn compress_one_locked(
 }
 
 struct EncodedCandidate {
+    /// Empty when the search was cancelled.
     bytes: Vec<u8>,
     ext: &'static str,
     over_limit: bool,
+}
+
+impl EncodedCandidate {
+    fn png(bytes: Vec<u8>, over_limit: bool) -> Self {
+        EncodedCandidate {
+            bytes,
+            ext: "png",
+            over_limit,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,6 +395,7 @@ struct SourceMeta {
     is_indexed: bool,
 }
 
+/// Search JPEG, HEIC or AVIF encodings of `capped` for the best one within `limit`.
 fn search_lossy_format(
     capped: &CFRetained<CGImage>,
     properties: &CFDictionary<CFString, CFType>,
@@ -406,24 +404,25 @@ fn search_lossy_format(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<EncodedCandidate, String> {
-    let (progressive, target_q, floor_q) = match uti {
-        "public.jpeg" => (true, JPEG_TARGET_Q, JPEG_FLOOR_Q),
-        "public.heic" => (false, HEIC_TARGET_Q, HEIC_FLOOR_Q),
-        "public.avif" => (false, AVIF_TARGET_Q, AVIF_FLOOR_Q),
-        _ => (false, JPEG_TARGET_Q, JPEG_FLOOR_Q),
+    let (target_q, floor_q) = match uti {
+        "public.heic" => (HEIC_TARGET_Q, HEIC_FLOOR_Q),
+        "public.avif" => (AVIF_TARGET_Q, AVIF_FLOOR_Q),
+        _ => (JPEG_TARGET_Q, JPEG_FLOOR_Q),
     };
-    let mut res = search_lossy_cg(
-        capped,
-        properties,
-        uti,
-        progressive,
+    let progressive = uti == "public.jpeg";
+    let (bytes, over_limit) = search_lossy_generic(
         target_q,
         floor_q,
         limit,
         cancel,
+        |_, scale| rescale_cg(capped, scale),
+        |image, q| encode_cg_to_memory(image, properties, uti, q, progressive),
     )?;
-    res.ext = ext;
-    Ok(res)
+    Ok(EncodedCandidate {
+        bytes,
+        ext,
+        over_limit,
+    })
 }
 
 fn classify_source(uti: &str, ext: &str) -> Option<SourceKind> {
@@ -474,42 +473,17 @@ fn prepare_compressed(
     };
     let limit = options.max_bytes() as usize;
 
+    let lossy = |uti, ext| search_lossy_format(&capped, &source.properties, uti, ext, limit, cancel);
     let candidate = match kind {
-        SourceKind::Jpeg => {
-            let out_ext = if ext == "jpeg" { "jpeg" } else { "jpg" };
-            search_lossy_format(&capped, &source.properties, "public.jpeg", out_ext, limit, cancel)?
-        }
-        SourceKind::Heic => {
-            let out_ext = if ext == "heif" { "heif" } else { "heic" };
-            search_lossy_format(&capped, &source.properties, "public.heic", out_ext, limit, cancel)?
-        }
-        SourceKind::Avif => {
-            search_lossy_format(&capped, &source.properties, "public.avif", "avif", limit, cancel)?
-        }
-        SourceKind::Webp => search_lossy_webp(
-            &capped,
-            None,
-            WEBP_TARGET_Q,
-            WEBP_FLOOR_Q,
-            limit,
-            cancel,
-        )?,
+        SourceKind::Jpeg => lossy("public.jpeg", if ext == "jpeg" { "jpeg" } else { "jpg" })?,
+        SourceKind::Heic => lossy("public.heic", if ext == "heif" { "heif" } else { "heic" })?,
+        SourceKind::Avif => lossy("public.avif", "avif")?,
+        SourceKind::Webp => search_lossy_webp(&capped, None, limit, cancel)?,
         SourceKind::Png => encode_png_target(&capped, &source, limit, options.fallback, cancel)?,
         SourceKind::Uncompressed => match options.fallback {
-            FallbackFormat::Keep => {
-                search_lossy_format(&capped, &source.properties, "public.jpeg", "jpg", limit, cancel)?
-            }
-            FallbackFormat::Heic => {
-                search_lossy_format(&capped, &source.properties, "public.heic", "heic", limit, cancel)?
-            }
-            FallbackFormat::Webp => search_lossy_webp(
-                &capped,
-                None,
-                WEBP_TARGET_Q,
-                WEBP_FLOOR_Q,
-                limit,
-                cancel,
-            )?,
+            FallbackFormat::Keep => lossy("public.jpeg", "jpg")?,
+            FallbackFormat::Heic => lossy("public.heic", "heic")?,
+            FallbackFormat::Webp => search_lossy_webp(&capped, None, limit, cancel)?,
         },
     };
 
@@ -559,7 +533,7 @@ fn open_upright_capped(
         let Some(raw_img) = image_source.image_at_index(primary, None) else {
             return Err("Cannot decode image".to_owned());
         };
-        let (stored_w, stored_h) = (CGImage::width(Some(&raw_img)), CGImage::height(Some(&raw_img)));
+        let (stored_w, stored_h) = bitmap::size(&raw_img);
         let (shown_w, shown_h) = if orientation.swaps_sides() {
             (stored_h, stored_w)
         } else {
@@ -614,31 +588,20 @@ fn rescale_cg(image: &CFRetained<CGImage>, scale: f64) -> Result<CFRetained<CGIm
     if scale >= 1.0 {
         return Ok(image.clone());
     }
-    let w = CGImage::width(Some(image));
-    let h = CGImage::height(Some(image));
+    let (w, h) = bitmap::size(image);
     let nw = ((w as f64 * scale).round() as usize).max(1);
     let nh = ((h as f64 * scale).round() as usize).max(1);
     edit::resize_cg(image, nw, nh)
 }
 
 fn flatten_on_white(image: &CGImage) -> Result<CFRetained<CGImage>, String> {
-    let w = CGImage::width(Some(image));
-    let h = CGImage::height(Some(image));
-    let space = edit::output_rgb_space(image);
-    let (context, _) = edit::make_bitmap_context(w, h, 0, space, CGImageAlphaInfo::NoneSkipLast)
-        .ok_or("Not enough memory")?;
-    let ctx = Some(&*context);
-    CGContext::set_rgb_fill_color(ctx, 1.0, 1.0, 1.0, 1.0);
-    CGContext::fill_rect(
-        ctx,
-        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)),
-    );
-    CGContext::draw_image(
-        ctx,
-        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)),
-        Some(image),
-    );
-    CGBitmapContextCreateImage(ctx).ok_or_else(|| "Cannot flatten image".to_owned())
+    let (w, h) = bitmap::size(image);
+    let space = bitmap::output_rgb_space(image);
+    let mut bitmap =
+        Bitmap::new(w, h, space, CGImageAlphaInfo::NoneSkipLast).ok_or("Not enough memory")?;
+    bitmap.rows_mut().for_each(|row| row.fill(255));
+    bitmap.draw(image, CGInterpolationQuality::None);
+    bitmap.image().ok_or_else(|| "Cannot flatten image".to_owned())
 }
 
 /// Encode `image` to memory via Image I/O (`public.jpeg`, `public.heic`, `public.avif`),
@@ -651,7 +614,7 @@ fn encode_cg_to_memory(
     progressive_jpeg: bool,
 ) -> Result<Vec<u8>, String> {
     let flattened;
-    let src_img = if uti == "public.jpeg" && edit::has_alpha_channel(image) {
+    let src_img = if uti == "public.jpeg" && bitmap::has_alpha_channel(image) {
         flattened = flatten_on_white(image)?;
         &*flattened
     } else {
@@ -709,13 +672,7 @@ where
         encode(scaled_cache[idx].as_ref().unwrap(), q)
     };
 
-    let qualities: &[f64] = if (target_q - floor_q).abs() < 1e-6 {
-        &[target_q]
-    } else {
-        &[target_q, floor_q]
-    };
-
-    for (pass, &q) in qualities.iter().enumerate() {
+    for (pass, q) in [target_q, floor_q].into_iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Ok((Vec::new(), true));
         }
@@ -725,9 +682,6 @@ where
                 return Ok((full, false));
             }
             track_over(full);
-            if n == 1 {
-                continue;
-            }
             1usize
         } else {
             // Target quality already failed at 0.50; probe 0.50 first before searching [0..n-1].
@@ -750,7 +704,6 @@ where
                 best_fit = data;
                 hi = mid;
             } else {
-                track_over(data);
                 lo = mid + 1;
             }
         }
@@ -758,32 +711,6 @@ where
     }
 
     Ok((smallest.unwrap_or_default(), true))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_lossy_cg(
-    capped: &CFRetained<CGImage>,
-    source_props: &CFDictionary<CFString, CFType>,
-    uti: &str,
-    progressive_jpeg: bool,
-    target_q: f64,
-    floor_q: f64,
-    limit: usize,
-    cancel: &AtomicBool,
-) -> Result<EncodedCandidate, String> {
-    let (bytes, over_limit) = search_lossy_generic(
-        target_q,
-        floor_q,
-        limit,
-        cancel,
-        |_, scale| rescale_cg(capped, scale),
-        |img, q| encode_cg_to_memory(img, source_props, uti, q, progressive_jpeg),
-    )?;
-    Ok(EncodedCandidate {
-        bytes,
-        ext: "",
-        over_limit,
-    })
 }
 
 // --- Straight RGB/RGBA pixel extraction for PNG & WebP ---
@@ -803,6 +730,16 @@ struct StraightPixels {
     icc_profile: Option<Vec<u8>>,
 }
 
+impl PixelBuf {
+    /// The bytes, and how many make up a pixel.
+    fn bytes(&self) -> (&[u8], usize) {
+        match self {
+            PixelBuf::Rgb(rgb) => (rgb, 3),
+            PixelBuf::Rgba(rgba) => (rgba, 4),
+        }
+    }
+}
+
 impl StraightPixels {
     fn has_transparency(&self) -> bool {
         matches!(self.data, PixelBuf::Rgba(_))
@@ -810,56 +747,26 @@ impl StraightPixels {
 }
 
 fn extract_straight_pixels(image: &CGImage) -> Result<StraightPixels, String> {
-    let (context, actual_space, width, height, stride, has_alpha) =
-        edit::render_rgb_bitmap(image)?;
-    let ptr = CGBitmapContextGetData(Some(&context)) as *const u8;
-    if ptr.is_null() {
-        return Err("Cannot access pixels".to_owned());
-    }
-    let raw = unsafe { std::slice::from_raw_parts(ptr, stride * height) };
-    let has_transparency = has_alpha
-        && (0..height).any(|y| {
-            raw[y * stride..y * stride + width * 4]
-                .chunks_exact(4)
-                .any(|px| px[3] < 255)
-        });
+    let (width, height) = bitmap::size(image);
+    let bitmap = Bitmap::from_image(image).ok_or("Cannot access pixels")?;
+    let pixels = || bitmap.rows().flat_map(|row| row.chunks_exact(4));
+    let has_transparency = bitmap::has_alpha_channel(image) && pixels().any(|px| px[3] < 255);
 
     let data = if has_transparency {
-        let mut rgba = vec![0u8; width * height * 4];
-        for y in 0..height {
-            let src_row = &raw[y * stride..y * stride + width * 4];
-            let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                let a = src[3];
-                if a == 255 {
-                    dst.copy_from_slice(src);
-                } else if a == 0 {
-                    dst.copy_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    dst[0] = edit::unpremultiply_channel(src[0], a);
-                    dst[1] = edit::unpremultiply_channel(src[1], a);
-                    dst[2] = edit::unpremultiply_channel(src[2], a);
-                    dst[3] = a;
-                }
-            }
-        }
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        pixels().for_each(|px| rgba.extend_from_slice(&bitmap::unpremultiply(px)));
         PixelBuf::Rgba(rgba)
     } else {
         let mut rgb = Vec::with_capacity(width * height * 3);
-        for y in 0..height {
-            let src_row = &raw[y * stride..y * stride + width * 4];
-            for px in src_row.chunks_exact(4) {
-                rgb.extend_from_slice(&px[..3]);
-            }
-        }
+        pixels().for_each(|px| rgb.extend_from_slice(&px[..3]));
         PixelBuf::Rgb(rgb)
     };
 
     // Match the ICC profile to the exact RGB context that produced these pixels.
     let icc_profile = CGImage::color_space(Some(image))
         .filter(|space| CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB)
-        .and(actual_space)
-        .and_then(|space| CGColorSpace::icc_data(Some(&space)))
+        .and(bitmap.space.as_ref())
+        .and_then(|space| CGColorSpace::icc_data(Some(space)))
         .map(|data| data.to_vec())
         .filter(|bytes| !bytes.is_empty());
 
@@ -964,14 +871,12 @@ fn write_riff_chunk(out: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) {
 fn search_lossy_webp(
     capped: &CFRetained<CGImage>,
     mut pre_extracted_full: Option<StraightPixels>,
-    target_q: f32,
-    floor_q: f32,
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<EncodedCandidate, String> {
     let (bytes, over_limit) = search_lossy_generic(
-        f64::from(target_q),
-        f64::from(floor_q),
+        WEBP_TARGET_Q,
+        WEBP_FLOOR_Q,
         limit,
         cancel,
         |idx, scale| {
@@ -1001,188 +906,100 @@ fn encode_png_target(
     fallback: FallbackFormat,
     cancel: &AtomicBool,
 ) -> Result<EncodedCandidate, String> {
-    let mut full_px = Some(extract_straight_pixels(capped)?);
-    let icc = full_px
-        .as_ref()
-        .and_then(|p| p.icc_profile.clone());
+    let cancelled = || cancel.load(Ordering::Acquire);
+    let full = extract_straight_pixels(capped)?;
 
     // 1. Check fast exact lossless indexed palette first (aborts immediately at 257 colors).
     //    If exact palette succeeds, skip slower 24/32-bit truecolor deflate at 1.0x.
-    let (mut smallest_png, exact_colors) = {
-        let px = full_px.as_ref().unwrap();
-        if let Some((exact, count)) = encode_png_exact_palette(px, icc.as_deref())? {
-            if exact.len() <= limit {
-                return Ok(EncodedCandidate {
-                    bytes: exact,
-                    ext: "png",
-                    over_limit: false,
-                });
-            }
-            (Some(exact), Some(count))
-        } else {
-            let lossless = encode_png_lossless(px, icc.as_deref())?;
-            if lossless.len() <= limit {
-                return Ok(EncodedCandidate {
-                    bytes: lossless,
-                    ext: "png",
-                    over_limit: false,
-                });
-            }
-            (Some(lossless), None)
+    let (mut smallest, exact_colors) = match encode_png_exact_palette(&full)? {
+        Some((exact, count)) => (exact, Some(count)),
+        None => (encode_png_lossless(&full)?, None),
+    };
+    if smallest.len() <= limit {
+        return Ok(EncodedCandidate::png(smallest, false));
+    }
+    let mut track_over = |data: Vec<u8>| {
+        if data.len() < smallest.len() {
+            smallest = data;
         }
     };
 
     // 2. Palette quantization is restricted to graphics (never photographs) and only tests
     //    palette sizes strictly smaller than any exact palette count already encoded.
-    {
-        let px = full_px.as_ref().unwrap();
-        if !is_photographic_pixels(px, source.is_indexed) {
-            let mut rgba_cache: Option<Vec<u8>> = None;
-            for colors in PNG_PALETTE_COLORS {
-                if exact_colors.is_some_and(|n| colors >= n) {
-                    continue;
-                }
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(EncodedCandidate {
-                        bytes: Vec::new(),
-                        ext: "png",
-                        over_limit: true,
-                    });
-                }
-                let rgba: &[u8] = match &px.data {
-                    PixelBuf::Rgba(buf) => buf,
-                    PixelBuf::Rgb(rgb) => rgba_cache.get_or_insert_with(|| {
-                        let mut buf = Vec::with_capacity(px.width * px.height * 4);
-                        for p in rgb.chunks_exact(3) {
-                            buf.extend_from_slice(p);
-                            buf.push(255);
-                        }
-                        buf
-                    }),
-                };
-                let data = encode_png_quantized(
-                    px.width,
-                    px.height,
-                    rgba,
-                    px.has_transparency(),
-                    colors,
-                    icc.as_deref(),
-                )?;
-                if data.len() <= limit {
-                    return Ok(EncodedCandidate {
-                        bytes: data,
-                        ext: "png",
-                        over_limit: false,
-                    });
-                }
-                if smallest_png.as_ref().is_none_or(|b| data.len() < b.len()) {
-                    smallest_png = Some(data);
-                }
+    if !is_photographic_pixels(&full, source.is_indexed) {
+        let rgba = LazyCell::new(|| match &full.data {
+            PixelBuf::Rgba(rgba) => Cow::Borrowed(rgba.as_slice()),
+            PixelBuf::Rgb(rgb) => rgb
+                .chunks_exact(3)
+                .flat_map(|px| [px[0], px[1], px[2], 255])
+                .collect(),
+        });
+        for colors in PNG_PALETTE_COLORS {
+            if exact_colors.is_some_and(|n| colors >= n) {
+                continue;
             }
+            if cancelled() {
+                return Ok(EncodedCandidate::png(Vec::new(), true));
+            }
+            let data = encode_png_quantized(&full, &rgba, colors)?;
+            if data.len() <= limit {
+                return Ok(EncodedCandidate::png(data, false));
+            }
+            track_over(data);
         }
     }
 
-    // Free full-res pixel buffer before downscale search unless WebP fallback will reuse it.
-    if fallback != FallbackFormat::Webp {
-        full_px = None;
-    }
+    // Free the full-size pixels before the downscale search unless the WebP fallback reuses them.
+    let full = (fallback == FallbackFormat::Webp).then_some(full);
 
     // 3. Binary-search lossless PNG downscaling across SCALE_STEPS[1..].
-    let last = SCALE_STEPS.len() - 1;
-    let eval_scale = |idx: usize| -> Result<Vec<u8>, String> {
-        let scaled = rescale_cg(capped, SCALE_STEPS[idx])?;
-        let px = extract_straight_pixels(&scaled)?;
-        encode_png_lossless(&px, px.icc_profile.as_deref())
-    };
-
-    if !cancel.load(Ordering::Acquire) && last >= 1 {
-        let mut best_fit = eval_scale(last)?;
-        if best_fit.len() <= limit {
-            let mut lo = 1usize;
-            let mut hi = last;
-            while lo < hi {
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(EncodedCandidate {
-                        bytes: Vec::new(),
-                        ext: "png",
-                        over_limit: true,
-                    });
-                }
-                let mid = lo + (hi - lo) / 2;
-                let data = eval_scale(mid)?;
-                if data.len() <= limit {
-                    best_fit = data;
-                    hi = mid;
-                } else {
-                    if smallest_png.as_ref().is_none_or(|b| data.len() < b.len()) {
-                        smallest_png = Some(data);
-                    }
-                    lo = mid + 1;
-                }
-            }
-            return Ok(EncodedCandidate {
-                bytes: best_fit,
-                ext: "png",
-                over_limit: false,
-            });
-        }
-        if smallest_png.as_ref().is_none_or(|b| best_fit.len() < b.len()) {
-            smallest_png = Some(best_fit);
-        }
+    if cancelled() {
+        return Ok(EncodedCandidate::png(Vec::new(), true));
     }
-
-    if cancel.load(Ordering::Acquire) {
-        return Ok(EncodedCandidate {
-            bytes: Vec::new(),
-            ext: "png",
-            over_limit: true,
-        });
+    let encode_scaled = |idx: usize| {
+        let scaled = rescale_cg(capped, SCALE_STEPS[idx])?;
+        encode_png_lossless(&extract_straight_pixels(&scaled)?)
+    };
+    let mut hi = SCALE_STEPS.len() - 1;
+    let mut best_fit = encode_scaled(hi)?;
+    if best_fit.len() <= limit {
+        let mut lo = 1usize;
+        while lo < hi {
+            if cancelled() {
+                return Ok(EncodedCandidate::png(Vec::new(), true));
+            }
+            let mid = lo + (hi - lo) / 2;
+            let data = encode_scaled(mid)?;
+            if data.len() <= limit {
+                best_fit = data;
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return Ok(EncodedCandidate::png(best_fit, false));
+    }
+    track_over(best_fit);
+    if cancelled() {
+        return Ok(EncodedCandidate::png(Vec::new(), true));
     }
 
     // 4. Optional format fallback for oversized photographic PNGs.
-    let pick_smaller = |res: EncodedCandidate, smallest_png: Option<Vec<u8>>| {
-        if res.over_limit && !res.bytes.is_empty() {
-            if let Some(png) = smallest_png {
-                if png.len() <= res.bytes.len() {
-                    return EncodedCandidate {
-                        bytes: png,
-                        ext: "png",
-                        over_limit: true,
-                    };
-                }
-            }
-        }
-        res
-    };
-    match fallback {
-        FallbackFormat::Keep => Ok(EncodedCandidate {
-            bytes: smallest_png.unwrap_or_default(),
-            ext: "png",
-            over_limit: true,
-        }),
+    let converted = match fallback {
+        FallbackFormat::Keep => return Ok(EncodedCandidate::png(smallest, true)),
         FallbackFormat::Heic => {
-            let res = search_lossy_format(
-                capped,
-                &source.properties,
-                "public.heic",
-                "heic",
-                limit,
-                cancel,
-            )?;
-            Ok(pick_smaller(res, smallest_png))
+            search_lossy_format(capped, &source.properties, "public.heic", "heic", limit, cancel)?
         }
-        FallbackFormat::Webp => {
-            let res = search_lossy_webp(
-                capped,
-                full_px,
-                WEBP_TARGET_Q,
-                WEBP_FLOOR_Q,
-                limit,
-                cancel,
-            )?;
-            Ok(pick_smaller(res, smallest_png))
-        }
-    }
+        FallbackFormat::Webp => search_lossy_webp(capped, full, limit, cancel)?,
+    };
+    let png_is_smaller = converted.over_limit
+        && !converted.bytes.is_empty()
+        && smallest.len() <= converted.bytes.len();
+    Ok(if png_is_smaller {
+        EncodedCandidate::png(smallest, true)
+    } else {
+        converted
+    })
 }
 
 /// Sample original pixels directly on a uniform stride (without interpolating new colors)
@@ -1191,10 +1008,7 @@ fn is_photographic_pixels(px: &StraightPixels, is_indexed: bool) -> bool {
     if is_indexed {
         return false;
     }
-    let (buf, stride) = match &px.data {
-        PixelBuf::Rgb(b) => (b.as_slice(), 3usize),
-        PixelBuf::Rgba(b) => (b.as_slice(), 4usize),
-    };
+    let (buf, stride) = px.data.bytes();
     let total_pixels = px.width * px.height;
     let step = (total_pixels / PHOTO_SAMPLE_TARGET).max(1);
     let mut seen: HashSet<u32> = HashSet::with_capacity(PHOTO_COLOR_THRESHOLD + 1);
@@ -1211,229 +1025,140 @@ fn is_photographic_pixels(px: &StraightPixels, is_indexed: bool) -> bool {
     false
 }
 
-fn encode_png_lossless(pixels: &StraightPixels, icc: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut info = png::Info::with_size(pixels.width as u32, pixels.height as u32);
+fn encode_png_lossless(pixels: &StraightPixels) -> Result<Vec<u8>, String> {
+    let mut info = png_info(pixels);
     let raw = match &pixels.data {
         PixelBuf::Rgba(rgba) => {
             info.color_type = png::ColorType::Rgba;
-            rgba.as_slice()
+            rgba
         }
         PixelBuf::Rgb(rgb) => {
             info.color_type = png::ColorType::Rgb;
-            rgb.as_slice()
+            rgb
         }
     };
-    info.bit_depth = png::BitDepth::Eight;
-    if let Some(profile) = icc {
-        info.icc_profile = Some(Cow::Borrowed(profile));
-    }
-
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::with_info(&mut out, info)
-            .map_err(|e| format!("PNG encoder setup failed: {e}"))?;
-        encoder.set_compression(png::Compression::Best);
-        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("PNG header failed: {e}"))?;
-        writer
-            .write_image_data(raw)
-            .map_err(|e| format!("PNG encode failed: {e}"))?;
-    }
-    Ok(out)
+    write_png(info, raw)
 }
 
 /// If the image has `<= 256` unique RGBA colors, encode a mathematically lossless indexed PNG.
-fn encode_png_exact_palette(
-    pixels: &StraightPixels,
-    icc: Option<&[u8]>,
-) -> Result<Option<(Vec<u8>, usize)>, String> {
-    let mut table: HashMap<u32, u8> = HashMap::with_capacity(257);
-    let mut palette = Vec::with_capacity(256 * 3);
-    let mut trns = Vec::new();
+/// Also returns the number of colors.
+fn encode_png_exact_palette(pixels: &StraightPixels) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let (buf, channels) = pixels.data.bytes();
+    let mut table: HashMap<u32, u8> = HashMap::with_capacity(256);
+    let mut palette = Vec::with_capacity(256);
     // Start small so photographs (which bail after ~257 pixels) don't allocate 8+ MB upfront.
     let mut indices = Vec::with_capacity(4096.min(pixels.width * pixels.height));
-
-    match &pixels.data {
-        PixelBuf::Rgba(rgba) => {
-            trns.reserve(256);
-            for px in rgba.chunks_exact(4) {
-                let key = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                let idx = if let Some(&existing) = table.get(&key) {
-                    existing
-                } else {
-                    if table.len() >= 256 {
-                        return Ok(None);
-                    }
-                    let next = table.len() as u8;
-                    table.insert(key, next);
-                    palette.extend_from_slice(&px[..3]);
-                    trns.push(px[3]);
-                    next
+    for px in buf.chunks_exact(channels) {
+        let color = [px[0], px[1], px[2], px.get(3).copied().unwrap_or(255)];
+        let key = u32::from_le_bytes(color);
+        let index = match table.get(&key) {
+            Some(&index) => index,
+            None => {
+                let Ok(next) = u8::try_from(palette.len()) else {
+                    return Ok(None);
                 };
-                indices.push(idx);
+                table.insert(key, next);
+                palette.push(color);
+                next
             }
-        }
-        PixelBuf::Rgb(rgb) => {
-            for px in rgb.chunks_exact(3) {
-                let key = u32::from_le_bytes([px[0], px[1], px[2], 255]);
-                let idx = if let Some(&existing) = table.get(&key) {
-                    existing
-                } else {
-                    if table.len() >= 256 {
-                        return Ok(None);
-                    }
-                    let next = table.len() as u8;
-                    table.insert(key, next);
-                    palette.extend_from_slice(px);
-                    next
-                };
-                indices.push(idx);
-            }
-        }
+        };
+        indices.push(index);
     }
-
-    let bytes = write_indexed_png(
-        pixels.width as u32,
-        pixels.height as u32,
-        &palette,
-        pixels.has_transparency().then_some(&trns),
-        &indices,
-        icc,
-    )?;
-    Ok(Some((bytes, table.len())))
+    let bytes = write_indexed_png(pixels, &palette, &indices)?;
+    Ok(Some((bytes, palette.len())))
 }
 
+/// Reduce `rgba`, the same image as `pixels`, to a palette of `colors`.
 fn encode_png_quantized(
-    width: usize,
-    height: usize,
+    pixels: &StraightPixels,
     rgba: &[u8],
-    has_transparency: bool,
     colors: usize,
-    icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     // Scale NeuQuant sample factor with pixel count so multi-megapixel graphics stay fast.
-    let pixel_count = width * height;
-    let samplefac = (pixel_count / 250_000).clamp(1, 10) as i32;
+    let samplefac = (pixels.width * pixels.height / 250_000).clamp(1, 10) as i32;
     let nq = color_quant::NeuQuant::new(samplefac, colors, rgba);
-    let mut palette = Vec::with_capacity(colors * 3);
-    let mut trns = Vec::with_capacity(colors);
-    for entry in nq.color_map_rgba().chunks_exact(4) {
-        palette.extend_from_slice(&entry[..3]);
-        trns.push(entry[3]);
-    }
+    let palette: Vec<[u8; 4]> = nq
+        .color_map_rgba()
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
     let indices: Vec<u8> = rgba
         .chunks_exact(4)
         .map(|px| nq.index_of(px) as u8)
         .collect();
-    write_indexed_png(
-        width as u32,
-        height as u32,
-        &palette,
-        has_transparency.then_some(&trns),
-        &indices,
-        icc,
-    )
+    write_indexed_png(pixels, &palette, &indices)
 }
 
+/// Encode `indices` into `palette` with the size and color profile of `pixels`.
 fn write_indexed_png(
-    width: u32,
-    height: u32,
-    palette: &[u8],
-    trns: Option<&[u8]>,
+    pixels: &StraightPixels,
+    palette: &[[u8; 4]],
     indices: &[u8],
-    icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    let mut info = png::Info::with_size(width, height);
+    let mut info = png_info(pixels);
     info.color_type = png::ColorType::Indexed;
-    info.bit_depth = png::BitDepth::Eight;
-    info.palette = Some(Cow::Borrowed(palette));
-    if let Some(alpha) = trns {
+    info.palette = Some(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect());
+    if pixels.has_transparency() {
         // Trim trailing opaque entries per PNG tRNS spec.
-        let keep = alpha.iter().rposition(|&a| a < 255).map_or(0, |i| i + 1);
+        let keep = palette.iter().rposition(|c| c[3] < 255).map_or(0, |i| i + 1);
         if keep > 0 {
-            info.trns = Some(Cow::Borrowed(&alpha[..keep]));
+            info.trns = Some(palette[..keep].iter().map(|c| c[3]).collect());
         }
     }
-    if let Some(profile) = icc {
-        info.icc_profile = Some(Cow::Borrowed(profile));
-    }
+    write_png(info, indices)
+}
 
+/// An 8-bit header with the size and color profile of `pixels`.
+fn png_info(pixels: &StraightPixels) -> png::Info<'_> {
+    let mut info = png::Info::with_size(pixels.width as u32, pixels.height as u32);
+    info.bit_depth = png::BitDepth::Eight;
+    info.icc_profile = pixels.icc_profile.as_deref().map(Cow::Borrowed);
+    info
+}
+
+fn write_png(info: png::Info, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::with_info(&mut out, info)
-            .map_err(|e| format!("PNG palette encoder setup failed: {e}"))?;
+    let encode = || -> Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::with_info(&mut out, info)?;
         encoder.set_compression(png::Compression::Best);
         encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("PNG palette header failed: {e}"))?;
-        writer
-            .write_image_data(indices)
-            .map_err(|e| format!("PNG palette encode failed: {e}"))?;
-    }
+        encoder.write_header()?.write_image_data(data)
+    };
+    encode().map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{opaque_image, pixels, write_image, TempDir};
+    use blickli_core::dedup::RgbaImage;
     use objc2_core_foundation::CFData;
-    use objc2_core_graphics::{kCGColorSpaceSRGB, CGBitmapContextCreate};
-    use objc2_image_io::kCGImageDestinationLossyCompressionQuality;
 
-    fn make_cg_image(rgba: &[u8], width: usize, height: usize, alpha: bool) -> CFRetained<CGImage> {
-        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-        let info = if alpha {
-            CGImageAlphaInfo::PremultipliedLast
-        } else {
-            CGImageAlphaInfo::NoneSkipLast
+    /// Random pixels, which no format compresses well.
+    fn noise(width: usize, height: usize) -> RgbaImage {
+        let state = std::cell::Cell::new(0x1234_5678u32);
+        pixels(width, height, |_, _| {
+            state.set(state.get().wrapping_mul(1664525).wrapping_add(1013904223));
+            let [r, g, b, _] = state.get().to_be_bytes();
+            [r, g, b, 255]
+        })
+    }
+
+    /// Compresses the file to 100 KB and checks that it became a smaller `ext` file.
+    #[track_caller]
+    fn assert_shrinks_to(path: &Path, fallback: FallbackFormat, ext: &str) {
+        let size = std::fs::metadata(path).unwrap().len();
+        let options = CompressOptions {
+            target_kb: 100,
+            fallback,
+            ..CompressOptions::default()
         };
-        let ctx = unsafe {
-            CGBitmapContextCreate(
-                std::ptr::null_mut(),
-                width,
-                height,
-                8,
-                width * 4,
-                space.as_deref(),
-                info.0,
-            )
-        }
-        .unwrap();
-        let ptr = CGBitmapContextGetData(Some(&ctx)) as *mut u8;
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, width * height * 4) };
-        dst.copy_from_slice(rgba);
-        CGBitmapContextCreateImage(Some(&ctx)).unwrap()
-    }
-
-    fn write_cg(image: &CGImage, uti: &str, path: &Path, quality: f64) {
-        let url = CFURL::from_file_path(path).unwrap();
-        unsafe {
-            let dest =
-                CGImageDestination::with_url(&url, &CFString::from_str(uti), 1, None).unwrap();
-            let q = CFNumber::new_f64(quality);
-            let props = CFDictionary::<CFString, CFType>::from_slices(
-                &[kCGImageDestinationLossyCompressionQuality],
-                &[q.as_ref()],
-            );
-            dest.add_image(image, Some(props.as_opaque()));
-            assert!(dest.finalize());
-        }
-    }
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "blickli-compress-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let encoded = prepare_compressed(path, size, options, &AtomicBool::new(false))
+            .unwrap()
+            .expect("a smaller file");
+        assert_eq!(encoded.ext, ext);
+        assert!((encoded.bytes.len() as u64) < size);
     }
 
     #[test]
@@ -1487,51 +1212,45 @@ mod tests {
 
     #[test]
     fn graphic_png_uses_exact_or_quantized_palette_and_shrinks() {
-        let (w, h) = (512, 512);
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let block = ((x / 64) + (y / 64)) % 4;
-                let color = match block {
-                    0 => [240, 60, 60, 255],
-                    1 => [60, 180, 90, 255],
-                    2 => [40, 110, 220, 255],
-                    _ => [250, 220, 70, 255],
-                };
-                rgba[i..i + 4].copy_from_slice(&color);
-            }
-        }
-        let img = make_cg_image(&rgba, w, h, false);
-        let px = extract_straight_pixels(&img).unwrap();
-        let (exact, count) = encode_png_exact_palette(&px, None).unwrap().unwrap();
+        let blocks = pixels(512, 512, |x, y| match (x / 64 + y / 64) % 4 {
+            0 => [240, 60, 60, 255],
+            1 => [60, 180, 90, 255],
+            2 => [40, 110, 220, 255],
+            _ => [250, 220, 70, 255],
+        });
+        let px = extract_straight_pixels(&opaque_image(&blocks)).unwrap();
+        let (exact, count) = encode_png_exact_palette(&px).unwrap().unwrap();
         assert_eq!(count, 4);
-        let full = encode_png_lossless(&px, None).unwrap();
-        assert!(exact.len() <= full.len());
+        assert!(exact.len() <= encode_png_lossless(&px).unwrap().len());
         assert!(!is_photographic_pixels(&px, false));
+    }
+
+    #[test]
+    fn an_exact_palette_holds_up_to_256_colors() {
+        let palette_of = |colors: usize| {
+            let image = pixels(colors, 2, |x, _| [(x % 256) as u8, (x / 256) as u8, 7, 255]);
+            let px = extract_straight_pixels(&opaque_image(&image)).unwrap();
+            encode_png_exact_palette(&px).unwrap().map(|(_, count)| count)
+        };
+        assert_eq!(palette_of(256), Some(256));
+        assert_eq!(palette_of(257), None);
     }
 
     #[test]
     fn webp_with_icc_profile_roundtrips_through_macos_imageio() {
         let (w, h) = (64, 48);
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                rgba[i] = (x * 4) as u8;
-                rgba[i + 1] = (y * 5) as u8;
-                rgba[i + 2] = 160;
-                rgba[i + 3] = if x < 16 { 128 } else { 255 };
-            }
-        }
-        let icc = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        let gradient = pixels(w, h, |x, y| {
+            let alpha = if x < 16 { 128 } else { 255 };
+            [(x * 4) as u8, (y * 5) as u8, 160, alpha]
+        });
+        let icc = bitmap::srgb()
             .and_then(|s| CGColorSpace::icc_data(Some(&s)))
             .map(|d| d.to_vec())
             .unwrap();
         let px = StraightPixels {
             width: w,
             height: h,
-            data: PixelBuf::Rgba(rgba),
+            data: PixelBuf::Rgba(gradient.data),
             icc_profile: Some(icc),
         };
 
@@ -1539,104 +1258,29 @@ mod tests {
         let cf = CFData::from_bytes(&encoded);
         let src = unsafe { CGImageSource::with_data(&cf, None) }.unwrap();
         let decoded = unsafe { src.image_at_index(0, None) }.unwrap();
-        assert_eq!(CGImage::width(Some(&decoded)), w);
-        assert_eq!(CGImage::height(Some(&decoded)), h);
+        assert_eq!(bitmap::size(&decoded), (w, h));
     }
 
     #[test]
-    fn jpeg_and_png_fallback_compress_under_cap_and_collect_recursive() {
-        let dir = temp_dir("integration");
-        let sub = dir.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        let (w, h) = (640, 480);
-        let mut rgba = vec![0u8; w * h * 4];
-        let mut state: u32 = 0x1234_5678;
-        for px in rgba.chunks_exact_mut(4) {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            px[0] = (state >> 24) as u8;
-            px[1] = (state >> 16) as u8;
-            px[2] = (state >> 8) as u8;
-            px[3] = 255;
+    fn oversized_photos_shrink_in_their_own_or_the_fallback_format() {
+        let dir = TempDir::new("compress");
+        let photo = opaque_image(&noise(640, 480));
+        let (jpg, png, bmp) = (dir.join("a.jpg"), dir.join("a.png"), dir.join("a.bmp"));
+        for path in [&jpg, &png, &bmp] {
+            write_image(&photo, path, 1.0);
         }
-        let img = make_cg_image(&rgba, w, h, false);
 
-        let jpg = dir.join("photo.jpg");
-        let png = sub.join("photo.png");
-        write_cg(&img, "public.jpeg", &jpg, 1.0);
-        write_cg(&img, "public.png", &png, 1.0);
-
-        let recursive = collect_folder_candidates(&dir, true, |_| false);
-        assert_eq!(recursive.len(), 2);
-        let flat = collect_folder_candidates(&dir, false, |_| false);
-        assert_eq!(flat.len(), 1);
-
-        let cancel = AtomicBool::new(false);
-        let jpg_orig = std::fs::metadata(&jpg).unwrap().len();
-        let opts = CompressOptions {
-            target_kb: 100,
-            max_dims: MaxDimensions::Uhd4k,
-            fallback: FallbackFormat::Keep,
-        };
-        let encoded_jpg = prepare_compressed(&jpg, jpg_orig, opts, &cancel)
-            .unwrap()
-            .expect("jpeg compressed");
-        assert_eq!(encoded_jpg.ext, "jpg");
-        assert!(encoded_jpg.bytes.len() < jpg_orig as usize);
-
-        let png_orig = std::fs::metadata(&png).unwrap().len();
-        let webp_opts = CompressOptions {
-            target_kb: 100,
-            max_dims: MaxDimensions::Uhd4k,
-            fallback: FallbackFormat::Webp,
-        };
-        let encoded_webp = prepare_compressed(&png, png_orig, webp_opts, &cancel)
-            .unwrap()
-            .expect("photographic png fell back to webp");
-        assert_eq!(encoded_webp.ext, "webp");
-        assert!(encoded_webp.bytes.len() < png_orig as usize);
-
-        let bmp = dir.join("raw.bmp");
-        write_cg(&img, "com.microsoft.bmp", &bmp, 1.0);
-        let bmp_orig = std::fs::metadata(&bmp).unwrap().len();
-        let encoded_bmp = prepare_compressed(&bmp, bmp_orig, opts, &cancel)
-            .unwrap()
-            .expect("bmp converted to jpeg");
-        assert_eq!(encoded_bmp.ext, "jpg");
-        assert!(encoded_bmp.bytes.len() < bmp_orig as usize);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_shrinks_to(&jpg, FallbackFormat::Keep, "jpg");
+        assert_shrinks_to(&png, FallbackFormat::Webp, "webp");
+        assert_shrinks_to(&bmp, FallbackFormat::Keep, "jpg");
     }
 
     #[test]
     #[ignore = "uses hardware VideoToolbox HEIC encoder via Image I/O"]
     fn heic_fallback_encodes_photographic_png() {
-        let dir = temp_dir("heic");
-        let (w, h) = (640, 480);
-        let mut rgba = vec![0u8; w * h * 4];
-        let mut state: u32 = 0xCAFE_BABE;
-        for px in rgba.chunks_exact_mut(4) {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            px[0] = (state >> 24) as u8;
-            px[1] = (state >> 16) as u8;
-            px[2] = (state >> 8) as u8;
-            px[3] = 255;
-        }
-        let img = make_cg_image(&rgba, w, h, false);
+        let dir = TempDir::new("compress-heic");
         let png = dir.join("photo.png");
-        write_cg(&img, "public.png", &png, 1.0);
-        let png_orig = std::fs::metadata(&png).unwrap().len();
-        let opts = CompressOptions {
-            target_kb: 100,
-            max_dims: MaxDimensions::Uhd4k,
-            fallback: FallbackFormat::Heic,
-        };
-        let cancel = AtomicBool::new(false);
-        let encoded = prepare_compressed(&png, png_orig, opts, &cancel)
-            .unwrap()
-            .expect("photographic png fell back to heic");
-        assert_eq!(encoded.ext, "heic");
-        assert!(encoded.bytes.len() < png_orig as usize);
-        let _ = std::fs::remove_dir_all(&dir);
+        write_image(&opaque_image(&noise(640, 480)), &png, 1.0);
+        assert_shrinks_to(&png, FallbackFormat::Heic, "heic");
     }
 }

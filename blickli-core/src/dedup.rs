@@ -1927,6 +1927,7 @@ pub fn build_duplicate_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{edited, panned, recolored, TempDir};
 
     fn hex(bytes: &[u8; 32]) -> String {
         use std::fmt::Write;
@@ -1994,41 +1995,32 @@ mod tests {
 
     #[test]
     fn exact_clusters_group_small_and_large_identical_files() {
-        let dir = std::env::temp_dir().join(format!("blickli-dedup-exact-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let p1 = dir.join("small_a.bin");
-        let p2 = dir.join("small_b.bin");
-        let p3 = dir.join("small_diff.bin");
-        std::fs::write(&p1, b"hello-world-12345").unwrap();
-        std::fs::write(&p2, b"hello-world-12345").unwrap();
-        std::fs::write(&p3, b"hello-world-99999").unwrap();
-
-        // Large files (> 32 KB) that share identical first & last 16 KB but differ in the middle!
-        let large_a = vec![0xABu8; 80_000];
-        let mut large_b = large_a.clone();
-        large_b[40_000] = 0xCD;
-        let p4 = dir.join("large_1.bin");
-        let p5 = dir.join("large_2.bin");
-        let p6 = dir.join("large_mid_diff.bin");
-        std::fs::write(&p4, &large_a).unwrap();
-        std::fs::write(&p5, &large_a).unwrap();
-        std::fs::write(&p6, &large_b).unwrap();
-
-        let files = vec![
-            (p1, 17),
-            (p2, 17),
-            (p3, 17),
-            (p4, 80_000),
-            (p5, 80_000),
-            (p6, 80_000),
+        // The large files share their first and last 16 KB and differ in the middle.
+        let large = vec![0xABu8; 80_000];
+        let mut large_edited = large.clone();
+        large_edited[40_000] = 0xCD;
+        let contents: [&[u8]; 6] = [
+            b"hello-world-12345",
+            b"hello-world-12345",
+            b"hello-world-99999",
+            &large,
+            &large,
+            &large_edited,
         ];
-        let cancel = AtomicBool::new(false);
-        let (clusters, reps) = find_exact_clusters(&files, &cancel, |_, _| {});
-        assert_eq!(clusters, vec![vec![0, 1], vec![3, 4]]);
-        assert_eq!(reps, vec![0, 2, 3, 5]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TempDir::new("dedup-exact");
+        let files: Vec<(PathBuf, u64)> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let path = dir.join(format!("{i}.bin"));
+                std::fs::write(&path, bytes).unwrap();
+                (path, bytes.len() as u64)
+            })
+            .collect();
+
+        let (clusters, reps) = find_exact_clusters(&files, &AtomicBool::new(false), |_, _| {});
+        assert_eq!(clusters, [[0, 1], [3, 4]]);
+        assert_eq!(reps, [0, 2, 3, 5]);
     }
 
     #[test]
@@ -2066,17 +2058,17 @@ mod tests {
     }
 
     #[test]
-    fn verify_pair_rejects_localized_blink_watermark_shift_color_and_alpha() {
+    fn verify_pair_accepts_recompression_and_rejects_edits() {
         let base = make_synthetic_photo(256, 192);
         let ma = meta("a.png", 256, 192, 120_000, FormatKind::LosslessHigh);
         let mb = meta("b.jpg", 256, 192, 45_000, FormatKind::LossyJpeg);
+        let verify = |other: &RgbaImage| verify_pair(&base, other, &ma, &mb);
 
-        // Identical passes as SamePixels.
-        let same = verify_pair(&base, &base, &ma, &mb);
+        let same = verify(&base);
         assert!(same.matched);
         assert_eq!(same.kind, Some(MatchKind::SamePixels));
 
-        // Mild uniform ±2 quantization noise (simulating high-quality recompression) passes.
+        // Uniform ±2 noise, as from a high-quality recompression.
         let mut noisy = base.clone();
         for (i, ch) in noisy.data.iter_mut().enumerate() {
             if i % 4 != 3 {
@@ -2084,117 +2076,67 @@ mod tests {
                 *ch = (i16::from(*ch) + delta).clamp(0, 255) as u8;
             }
         }
-        let mild = verify_pair(&base, &noisy, &ma, &mb);
+        let mild = verify(&noisy);
         assert!(mild.matched, "mild noise should match: {:?}", mild.metrics);
         assert_eq!(mild.kind, Some(MatchKind::NearIdentical));
 
-        // 1. Small localized change (14×14 patch changed — blink/watermark/text).
-        let mut blink = base.clone();
-        for y in 60..74 {
-            for x in 100..114 {
-                let o = (y * 256 + x) * 4;
-                blink.data[o] = blink.data[o].saturating_add(90);
-                blink.data[o + 1] = blink.data[o + 1].saturating_sub(70);
-            }
+        let edits = [
+            // A blink, a watermark or a changed word.
+            (
+                "14×14 patch",
+                edited(&base, 100..114, 60..74, |px| {
+                    px[0] = px[0].saturating_add(90);
+                    px[1] = px[1].saturating_sub(70);
+                }),
+            ),
+            ("4 px pan", panned(&base, 4)),
+            (
+                "brighter by 12",
+                recolored(&base, |px| {
+                    px[..3].iter_mut().for_each(|ch| *ch = ch.saturating_add(12));
+                }),
+            ),
+            (
+                "warmer",
+                recolored(&base, |px| {
+                    px[0] = px[0].saturating_add(10);
+                    px[2] = px[2].saturating_sub(8);
+                }),
+            ),
+            ("transparent corner", edited(&base, 0..40, 0..40, |px| px[3] = 0)),
+        ];
+        for (edit, image) in &edits {
+            let result = verify(image);
+            assert!(!result.matched, "{edit} matched: {:?}", result.metrics);
         }
-        assert!(!verify_pair(&base, &blink, &ma, &mb).matched);
-
-        // 2. Small camera pan (shifted by 4px horizontally).
-        let mut shifted = base.clone();
-        for y in 0..192 {
-            for x in 0..256 {
-                let sx = (x + 4).min(255);
-                let dst = (y * 256 + x) * 4;
-                let src = (y * 256 + sx) * 4;
-                shifted.data[dst..dst + 4].copy_from_slice(&base.data[src..src + 4]);
-            }
-        }
-        assert!(!verify_pair(&base, &shifted, &ma, &mb).matched);
-
-        // 3. Brightness boost (+12 across all pixels).
-        let mut brighter = base.clone();
-        for px in brighter.data.chunks_exact_mut(4) {
-            px[0] = px[0].saturating_add(12);
-            px[1] = px[1].saturating_add(12);
-            px[2] = px[2].saturating_add(12);
-        }
-        assert!(!verify_pair(&base, &brighter, &ma, &mb).matched);
-
-        // 4. Warm color tint (+10 R, -8 B).
-        let mut warm = base.clone();
-        for px in warm.data.chunks_exact_mut(4) {
-            px[0] = px[0].saturating_add(10);
-            px[2] = px[2].saturating_sub(8);
-        }
-        assert!(!verify_pair(&base, &warm, &ma, &mb).matched);
-
-        // 5. Transparent cutout vs opaque image.
-        let mut cutout = base.clone();
-        for y in 0..40 {
-            for x in 0..40 {
-                cutout.data[(y * 256 + x) * 4 + 3] = 0;
-            }
-        }
-        assert!(!verify_pair(&base, &cutout, &ma, &mb).matched);
     }
 
     #[test]
     fn quality_ranking_keeps_higher_resolution_lossless_bitrate_metadata_and_original_name() {
-        let empty = HashSet::new();
-        let hi_res = meta("hi.jpg", 4000, 3000, 1_500_000, FormatKind::LossyJpeg);
-        let lo_res = meta("lo.png", 1600, 1200, 3_000_000, FormatKind::LosslessHigh);
-        assert_eq!(
-            compare_quality(&hi_res, &lo_res, &empty, None),
-            CmpOrdering::Less
-        );
+        use FormatKind::{LosslessHigh, LosslessUncompressed, LossyJpeg};
+        let stems = HashSet::from(["beach", "beach copy", "beach (1)"].map(String::from));
+        #[track_caller]
+        fn assert_better(better: &ImageMetadata, worse: &ImageMetadata, stems: &HashSet<String>) {
+            assert_eq!(compare_quality(better, worse, stems, None), CmpOrdering::Less);
+        }
 
-        let png = meta("a.png", 2000, 1500, 2_500_000, FormatKind::LosslessHigh);
-        let jpg_hi = meta("b.jpg", 2000, 1500, 1_800_000, FormatKind::LossyJpeg);
-        let jpg_lo = meta("c.jpg", 2000, 1500, 400_000, FormatKind::LossyJpeg);
-        let bmp = meta(
-            "d.bmp",
-            2000,
-            1500,
-            9_000_000,
-            FormatKind::LosslessUncompressed,
-        );
-        assert_eq!(
-            compare_quality(&png, &jpg_hi, &empty, None),
-            CmpOrdering::Less
-        );
-        assert_eq!(compare_quality(&png, &bmp, &empty, None), CmpOrdering::Less);
-        assert_eq!(
-            compare_quality(&jpg_hi, &jpg_lo, &empty, None),
-            CmpOrdering::Less
-        );
+        let hi_res = meta("hi.jpg", 4000, 3000, 1_500_000, LossyJpeg);
+        let lo_res = meta("lo.png", 1600, 1200, 3_000_000, LosslessHigh);
+        assert_better(&hi_res, &lo_res, &stems);
 
-        let orig = meta("beach.jpg", 2000, 1500, 1_000_000, FormatKind::LossyJpeg);
-        let copy = meta(
-            "beach copy.jpg",
-            2000,
-            1500,
-            1_000_000,
-            FormatKind::LossyJpeg,
-        );
-        let copy_num = meta(
-            "beach (1).jpg",
-            2000,
-            1500,
-            1_000_000,
-            FormatKind::LossyJpeg,
-        );
-        let stems: HashSet<String> = ["beach", "beach copy", "beach (1)"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            compare_quality(&orig, &copy, &stems, None),
-            CmpOrdering::Less
-        );
-        assert_eq!(
-            compare_quality(&orig, &copy_num, &stems, None),
-            CmpOrdering::Less
-        );
+        let png = meta("a.png", 2000, 1500, 2_500_000, LosslessHigh);
+        let bmp = meta("d.bmp", 2000, 1500, 9_000_000, LosslessUncompressed);
+        let jpg_hi = meta("b.jpg", 2000, 1500, 1_800_000, LossyJpeg);
+        let jpg_lo = meta("c.jpg", 2000, 1500, 400_000, LossyJpeg);
+        assert_better(&png, &jpg_hi, &stems);
+        assert_better(&png, &bmp, &stems);
+        assert_better(&jpg_hi, &jpg_lo, &stems);
+
+        let original = meta("beach.jpg", 2000, 1500, 1_000_000, LossyJpeg);
+        for copy in ["beach copy.jpg", "beach (1).jpg"] {
+            let copy = meta(copy, 2000, 1500, 1_000_000, LossyJpeg);
+            assert_better(&original, &copy, &stems);
+        }
     }
 
     #[test]
@@ -2204,20 +2146,12 @@ mod tests {
         let m0 = meta("a.png", 2000, 1500, 4_000_000, FormatKind::LosslessHigh);
         let m1 = meta("b.jpg", 2000, 1500, 1_200_000, FormatKind::LossyJpeg);
         let m2 = meta("c.jpg", 2000, 1500, 800_000, FormatKind::LossyJpeg);
-        let edges = vec![
-            VerifiedEdge {
-                a: 0,
-                b: 1,
-                kind: MatchKind::NearIdentical,
-                similarity: 0.992,
-            },
-            VerifiedEdge {
-                a: 1,
-                b: 2,
-                kind: MatchKind::NearIdentical,
-                similarity: 0.991,
-            },
-        ];
+        let edges = [(0, 1), (1, 2)].map(|(a, b)| VerifiedEdge {
+            a,
+            b,
+            kind: MatchKind::NearIdentical,
+            similarity: 0.99,
+        });
         let groups = build_duplicate_groups(&[m0, m1, m2], &[], &edges, None);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 2);

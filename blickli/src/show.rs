@@ -5,7 +5,7 @@ use super::*;
 impl AppDelegate {
     /// Remove deleted paths from the active slideshow, closing it if empty.
     pub(crate) fn drop_from_slideshow(&self, paths: &[PathBuf]) {
-        let (emptied, current_changed, len_changed, prefetch) = {
+        let (emptied, current_changed, len_changed) = {
             let mut show = self.ivars().show.borrow_mut();
             let Some(show) = show.as_mut() else { return };
             let before_len = show.playlist.len();
@@ -21,32 +21,38 @@ impl AppDelegate {
             }
             let current_changed = show.playlist.current().cloned() != before_current;
             let len_changed = show.playlist.len() != before_len;
-            let prefetch = if !show.playlist.is_empty() && !current_changed && len_changed {
-                [1i64, -1]
-                    .into_iter()
-                    .filter_map(|delta| show.playlist.peek(delta).cloned())
-                    .filter(|p| {
-                        !decoder::is_animated_ext(p)
-                            && !show.cache.contains(p)
-                            && show.saving.in_flight(p) == blickli_core::Orientation::UP
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (show.playlist.is_empty(), current_changed, len_changed, prefetch)
+            (show.playlist.is_empty(), current_changed, len_changed)
         };
         if emptied {
             self.end_slideshow();
         } else if current_changed {
             self.show_current();
         } else if len_changed {
-            if let Some(engine) = self.ivars().engine.get() {
-                for path in prefetch {
-                    engine.prefetch_slide(path);
-                }
-            }
+            self.prefetch_neighbors();
             self.update_overlay();
+        }
+    }
+
+    /// Decode the slides on either side ahead of time. Needed whenever the play order changes.
+    pub(crate) fn prefetch_neighbors(&self) {
+        let show = self.ivars().show.borrow();
+        let (Some(engine), Some(show)) = (self.ivars().engine.get(), show.as_ref()) else {
+            return;
+        };
+        let current = show.playlist.current();
+        let next = show.playlist.peek(1);
+        // Two looping slides have the same one on both sides.
+        let previous = show.playlist.peek(-1).filter(|path| Some(*path) != next);
+        for path in next.into_iter().chain(previous) {
+            // Animated slides skip the cache and are decoded only when current, and a
+            // rotation still being written to disk would make the decode stale.
+            if Some(path) != current
+                && !decoder::is_animated_ext(path)
+                && !show.cache.contains(path)
+                && show.saving.in_flight(path) == blickli_core::Orientation::UP
+            {
+                engine.prefetch_slide(path.clone());
+            }
         }
     }
 
@@ -714,15 +720,6 @@ impl AppDelegate {
             let cleared_flash =
                 had_flash.then(|| (show.overlay_box.clone(), show.controls.active_edit()));
 
-            let mut wanted: Vec<PathBuf> = Vec::with_capacity(3);
-            for delta in [0i64, 1, -1] {
-                if let Some(path) = show.playlist.peek(delta) {
-                    if !wanted.contains(path) {
-                        wanted.push(path.clone());
-                    }
-                }
-            }
-
             let mut cached_display = None;
             let mut clear_anim_view = None;
             if let Some(current) = show.playlist.current().cloned() {
@@ -738,26 +735,13 @@ impl AppDelegate {
                     show.displayed_path = None;
                     clear_anim_view = Some(show.view.clone());
                 }
-            }
-            let current = show.playlist.current().cloned();
-            for path in wanted {
-                // Animated slides skip the cache and are decoded only when current.
-                let animated = decoder::is_animated_ext(&path);
-                let is_current = Some(&path) == current.as_ref();
-                if animated && !is_current {
-                    continue;
-                }
-                if !show.cache.contains(&path) {
-                    if is_current {
-                        engine.request_slide(path);
-                    } else if show.saving.in_flight(&path) == blickli_core::Orientation::UP {
-                        // Skip prefetching a neighbor whose rotation is still being written to disk.
-                        engine.prefetch_slide(path);
-                    }
+                if !show.cache.contains(&current) {
+                    engine.request_slide(current);
                 }
             }
             (cleared_flash, cached_display, clear_anim_view)
         };
+        self.prefetch_neighbors();
         if let Some((overlay_box, active_edit)) = cleared_flash {
             overlay_box.setHidden(active_edit || !self.ivars().overlay_visible.get());
         }
@@ -1336,11 +1320,8 @@ impl AppDelegate {
         let Some(preview) = show.upscale_preview.as_ref() else {
             return;
         };
-        let ow = CGImage::width(Some(&preview.original));
-        let oh = CGImage::height(Some(&preview.original));
-        let target_img = preview.current_image();
-        let nw = CGImage::width(Some(target_img));
-        let nh = CGImage::height(Some(target_img));
+        let (ow, oh) = bitmap::size(&preview.original);
+        let (nw, nh) = bitmap::size(preview.current_image());
         let text = format!("{ow}×{oh} → {nw}×{nh}");
         show.controls
             .upscale_dims

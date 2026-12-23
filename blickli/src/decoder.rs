@@ -26,29 +26,27 @@ use objc2_image_io::{
     kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize, CGImageSource,
 };
 
+use crate::bitmap;
+
+/// Image I/O metadata: values of any type under string keys.
+pub(crate) type Properties = CFDictionary<CFString, CFType>;
+
 /// Oriented pixel dimensions read from the image header without decoding pixels.
 pub fn image_dimensions(path: &Path) -> Option<(i64, i64)> {
-    let url = CFURL::from_file_path(path)?;
-    unsafe {
-        let src = CGImageSource::with_url(&url, None)?;
-        source_dimensions(&src)
-    }
+    let src = open_source(path)?;
+    source_dimensions(&src)
 }
 
 fn source_dimensions(src: &CGImageSource) -> Option<(i64, i64)> {
-    unsafe {
-        let props = src.properties_at_index(src.primary_image_index(), None)?;
-        let props = CFRetained::cast_unchecked(props);
-        shown_dimensions(&props)
-    }
+    let props = source_properties(src)?;
+    shown_dimensions(&props)
 }
 
 /// Swap width and height for EXIF orientations 5–8 to match decoded output.
-fn shown_dimensions(props: &CFDictionary<CFString, CFType>) -> Option<(i64, i64)> {
-    let width = number(props, unsafe { kCGImagePropertyPixelWidth })?.as_i64()?;
-    let height = number(props, unsafe { kCGImagePropertyPixelHeight })?.as_i64()?;
-    let on_its_side = number(props, unsafe { kCGImagePropertyOrientation })
-        .and_then(|n| n.as_i64())
+pub(crate) fn shown_dimensions(props: &Properties) -> Option<(i64, i64)> {
+    let width = integer(props, unsafe { kCGImagePropertyPixelWidth })?;
+    let height = integer(props, unsafe { kCGImagePropertyPixelHeight })?;
+    let on_its_side = integer(props, unsafe { kCGImagePropertyOrientation })
         .is_some_and(|orientation| (5..=8).contains(&orientation));
     Some(if on_its_side {
         (height, width)
@@ -60,18 +58,10 @@ fn shown_dimensions(props: &CFDictionary<CFString, CFType>) -> Option<(i64, i64)
 /// Key-value metadata rows from the image header for the Info panel and EXIF overlay.
 pub fn image_info(path: &Path) -> Vec<(String, String)> {
     let mut rows = Vec::new();
-    let Some(url) = CFURL::from_file_path(path) else {
+    let Some(props) = open_source(path).and_then(|src| source_properties(&src)) else {
         return rows;
     };
     unsafe {
-        let Some(src) = CGImageSource::with_url(&url, None) else {
-            return rows;
-        };
-        let Some(props) = src.properties_at_index(src.primary_image_index(), None) else {
-            return rows;
-        };
-        let props: CFRetained<CFDictionary<CFString, CFType>> = CFRetained::cast_unchecked(props);
-
         if let Some((width, height)) = shown_dimensions(&props) {
             rows.push(("Dimensions".into(), format!("{width} × {height}")));
         }
@@ -105,34 +95,26 @@ pub fn image_info(path: &Path) -> Vec<(String, String)> {
                 let shown = crate::exif_date_text(&taken).unwrap_or(taken);
                 rows.push(("Taken".into(), shown));
             }
-            if let Some(seconds) =
-                number(&exif, kCGImagePropertyExifExposureTime).and_then(|n| n.as_f64())
-            {
+            if let Some(seconds) = decimal(&exif, kCGImagePropertyExifExposureTime) {
                 rows.push(("Exposure".into(), exposure(seconds)));
             }
-            let aperture = number(&exif, kCGImagePropertyExifFNumber)
-                .and_then(|n| n.as_f64())
-                .or_else(|| {
-                    number(&exif, kCGImagePropertyExifApertureValue)
-                        .and_then(|n| n.as_f64())
-                        .map(|av| 2.0_f64.powf(av / 2.0))
-                });
+            let aperture = decimal(&exif, kCGImagePropertyExifFNumber).or_else(|| {
+                decimal(&exif, kCGImagePropertyExifApertureValue).map(|av| 2.0_f64.powf(av / 2.0))
+            });
             if let Some(aperture) = aperture {
                 rows.push(("Aperture".into(), format!("f/{aperture:.1}")));
             }
             if let Some(iso) = first_number(&exif, kCGImagePropertyExifISOSpeedRatings) {
                 rows.push(("ISO".into(), format!("{iso}")));
             }
-            if let Some(focal) =
-                number(&exif, kCGImagePropertyExifFocalLength).and_then(|n| n.as_f64())
-            {
+            if let Some(focal) = decimal(&exif, kCGImagePropertyExifFocalLength) {
                 rows.push(("Focal length".into(), format!("{focal:.0} mm")));
             }
         }
 
         if let Some(gps) = sub_dictionary(&props, kCGImagePropertyGPSDictionary) {
-            let lat = number(&gps, kCGImagePropertyGPSLatitude).and_then(|n| n.as_f64());
-            let lon = number(&gps, kCGImagePropertyGPSLongitude).and_then(|n| n.as_f64());
+            let lat = decimal(&gps, kCGImagePropertyGPSLatitude);
+            let lon = decimal(&gps, kCGImagePropertyGPSLongitude);
             if let (Some(lat), Some(lon)) = (lat, lon) {
                 let lat_ref = text(&gps, kCGImagePropertyGPSLatitudeRef).unwrap_or_default();
                 let lon_ref = text(&gps, kCGImagePropertyGPSLongitudeRef).unwrap_or_default();
@@ -158,17 +140,21 @@ fn exposure(seconds: f64) -> String {
     }
 }
 
-fn text(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<String> {
+pub(crate) fn text(dict: &Properties, key: &CFString) -> Option<String> {
     let value = dict.get(key)?.downcast::<CFString>().ok()?.to_string();
     (!value.trim().is_empty()).then_some(value)
 }
 
-fn number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<CFRetained<CFNumber>> {
-    dict.get(key)?.downcast::<CFNumber>().ok()
+pub(crate) fn integer(dict: &Properties, key: &CFString) -> Option<i64> {
+    dict.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
+}
+
+fn decimal(dict: &Properties, key: &CFString) -> Option<f64> {
+    dict.get(key)?.downcast::<CFNumber>().ok()?.as_f64()
 }
 
 /// ISO arrives as an array of one number.
-fn first_number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
+fn first_number(dict: &Properties, key: &CFString) -> Option<i64> {
     let value = dict.get(key)?;
     if let Ok(number) = value.clone().downcast::<CFNumber>() {
         return number.as_i64();
@@ -183,10 +169,7 @@ fn first_number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option
         .and_then(|number| number.as_i64())
 }
 
-fn sub_dictionary(
-    dict: &CFDictionary<CFString, CFType>,
-    key: &CFString,
-) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+pub(crate) fn sub_dictionary(dict: &Properties, key: &CFString) -> Option<CFRetained<Properties>> {
     let value = dict.get(key)?.downcast::<CFDictionary>().ok()?;
     Some(unsafe { CFRetained::cast_unchecked(value) })
 }
@@ -195,15 +178,11 @@ pub struct ImageIoDecoder;
 
 /// EXIF capture date from the header, no decode.
 fn exif_date(path: &Path) -> Option<SystemTime> {
-    let url = CFURL::from_file_path(path)?;
-    unsafe {
-        let src = CGImageSource::with_url(&url, None)?;
-        let props = src.properties_at_index(src.primary_image_index(), None)?;
-        let props: CFRetained<CFDictionary<CFString, CFType>> = CFRetained::cast_unchecked(props);
-        let exif = sub_dictionary(&props, kCGImagePropertyExifDictionary)?;
-        let value = text(&exif, kCGImagePropertyExifDateTimeOriginal)?;
-        blickli_core::parse_exif_datetime(&value)
-    }
+    let src = open_source(path)?;
+    let props = source_properties(&src)?;
+    let exif = sub_dictionary(&props, unsafe { kCGImagePropertyExifDictionary })?;
+    let taken = text(&exif, unsafe { kCGImagePropertyExifDateTimeOriginal })?;
+    blickli_core::parse_exif_datetime(&taken)
 }
 
 /// Finder's "date added".
@@ -220,16 +199,38 @@ fn date_added(path: &Path) -> Option<SystemTime> {
         .map(|d| std::time::UNIX_EPOCH + d)
 }
 
-fn open_source_uncached(url: &CFURL) -> Option<CFRetained<CGImageSource>> {
+fn open_source(path: &Path) -> Option<CFRetained<CGImageSource>> {
+    let url = CFURL::from_file_path(path)?;
+    unsafe { CGImageSource::with_url(&url, None) }
+}
+
+/// Open an image for a one-off decode, without Image I/O keeping the pixels.
+pub(crate) fn open_source_uncached(path: &Path) -> Option<CFRetained<CGImageSource>> {
+    let url = CFURL::from_file_path(path)?;
     unsafe {
         let no: &CFBoolean = CFBoolean::new(false);
         let opts: CFRetained<CFDictionary<CFString, CFType>> =
             CFDictionary::from_slices(&[kCGImageSourceShouldCache], &[no.as_ref()]);
-        CGImageSource::with_url(url, Some(opts.as_ref()))
+        CGImageSource::with_url(&url, Some(opts.as_ref()))
     }
 }
 
-/// A capped, oriented decode from an open `CGImageSource`. `from_image` is
+/// Header properties of the primary image.
+pub(crate) fn source_properties(src: &CGImageSource) -> Option<CFRetained<Properties>> {
+    unsafe {
+        let props = src.properties_at_index(src.primary_image_index(), None)?;
+        Some(CFRetained::cast_unchecked(props))
+    }
+}
+
+/// A full decode, turned upright and at most `max_px` on its long edge.
+pub(crate) fn decode_upright(src: &CGImageSource, max_px: i32) -> Option<CFRetained<CGImage>> {
+    thumbnail_from_source(src, max_px, unsafe {
+        kCGImageSourceCreateThumbnailFromImageAlways
+    })
+}
+
+/// A capped, oriented decode. `from_image` is
 /// `Always` for a real decode and `IfAbsent` to accept the file's embedded preview.
 fn thumbnail_from_source(
     src: &CGImageSource,
@@ -258,11 +259,8 @@ impl ImageDecoder for ImageIoDecoder {
 
     fn decode(&self, path: &Path, max_px: i32) -> Option<Self::Image> {
         objc2::rc::autoreleasepool(|_| {
-            let url = CFURL::from_file_path(path)?;
-            let src = open_source_uncached(&url)?;
-            thumbnail_from_source(&src, max_px, unsafe {
-                kCGImageSourceCreateThumbnailFromImageAlways
-            })
+            let src = open_source_uncached(path)?;
+            decode_upright(&src, max_px)
         })
     }
 
@@ -270,13 +268,13 @@ impl ImageDecoder for ImageIoDecoder {
     /// otherwise decode from the same open `CGImageSource`.
     fn decode_thumb(&self, path: &Path, max_px: i32) -> Option<Self::Image> {
         objc2::rc::autoreleasepool(|_| {
-            let url = CFURL::from_file_path(path)?;
-            let src = open_source_uncached(&url)?;
+            let src = open_source_uncached(path)?;
             let fast = thumbnail_from_source(&src, max_px, unsafe {
                 kCGImageSourceCreateThumbnailFromImageIfAbsent
             });
             if let Some(image) = &fast {
-                let long_edge = CGImage::width(Some(image)).max(CGImage::height(Some(image)));
+                let (width, height) = bitmap::size(image);
+                let long_edge = width.max(height);
                 if long_edge * 2 >= max_px as usize {
                     return fast;
                 }
@@ -287,10 +285,7 @@ impl ImageDecoder for ImageIoDecoder {
                     }
                 }
             }
-            thumbnail_from_source(&src, max_px, unsafe {
-                kCGImageSourceCreateThumbnailFromImageAlways
-            })
-            .or(fast)
+            decode_upright(&src, max_px).or(fast)
         })
     }
 
@@ -313,9 +308,8 @@ impl ImageDecoder for ImageIoDecoder {
             return None;
         }
         objc2::rc::autoreleasepool(|_| {
-            let url = CFURL::from_file_path(path)?;
+            let src = open_source(path)?;
             unsafe {
-                let src = CGImageSource::with_url(&url, None)?;
                 let count = src.count();
                 if count < 2 {
                     return None;
@@ -360,40 +354,39 @@ pub fn is_animated_ext(path: &Path) -> bool {
 fn frame_delay(src: &CGImageSource, index: usize) -> f64 {
     let delay = unsafe {
         src.properties_at_index(index, None).and_then(|props| {
-            let props: CFRetained<CFDictionary<CFString, CFType>> =
-                CFRetained::cast_unchecked(props);
-            if let Some(gif) = sub_dictionary(&props, kCGImagePropertyGIFDictionary) {
-                number(&gif, kCGImagePropertyGIFUnclampedDelayTime)
-                    .and_then(|n| n.as_f64())
+            let props: CFRetained<Properties> = CFRetained::cast_unchecked(props);
+            let delay = |format, unclamped, clamped| {
+                let format = sub_dictionary(&props, format)?;
+                decimal(&format, unclamped)
                     .filter(|&d| d > 0.0)
-                    .or_else(|| {
-                        number(&gif, kCGImagePropertyGIFDelayTime).and_then(|n| n.as_f64())
-                    })
-            } else if let Some(webp) = sub_dictionary(&props, kCGImagePropertyWebPDictionary) {
-                number(&webp, kCGImagePropertyWebPUnclampedDelayTime)
-                    .and_then(|n| n.as_f64())
-                    .filter(|&d| d > 0.0)
-                    .or_else(|| {
-                        number(&webp, kCGImagePropertyWebPDelayTime).and_then(|n| n.as_f64())
-                    })
-            } else {
-                None
-            }
+                    .or_else(|| decimal(&format, clamped))
+            };
+            delay(
+                kCGImagePropertyGIFDictionary,
+                kCGImagePropertyGIFUnclampedDelayTime,
+                kCGImagePropertyGIFDelayTime,
+            )
+            .or_else(|| {
+                delay(
+                    kCGImagePropertyWebPDictionary,
+                    kCGImagePropertyWebPUnclampedDelayTime,
+                    kCGImagePropertyWebPDelayTime,
+                )
+            })
         })
     };
-    match delay {
-        Some(d) if d > 0.011 => d,
-        _ => 0.1,
-    }
+    delay.filter(|&d| d > 0.011).unwrap_or(0.1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
 
     #[test]
     fn animated_gifs_decode_every_frame() {
-        let path = std::env::temp_dir().join("blickli-anim-selfcheck.gif");
+        let dir = TempDir::new("animated");
+        let path = dir.join("a.gif");
         std::fs::write(&path, crate::e2e::ANIMATED_GIF).unwrap();
         let frames = ImageIoDecoder.decode_frames(&path).expect("animated");
         assert_eq!(frames.len(), 2);
@@ -401,7 +394,6 @@ mod tests {
         assert!(ImageIoDecoder
             .decode_frames(Path::new("/x/a.jpg"))
             .is_none());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -417,15 +409,11 @@ mod tests {
     #[test]
     fn a_photo_on_its_side_reports_its_shown_size() {
         // Stored 4×2 with EXIF orientation 6: shown 2×4.
-        let path = std::env::temp_dir().join("blickli-rotated-selfcheck.jpg");
+        let dir = TempDir::new("rotated");
+        let path = dir.join("a.jpg");
         std::fs::write(&path, include_bytes!("../testdata/rotated-6.jpg")).unwrap();
         assert_eq!(image_dimensions(&path), Some((2, 4)));
         let decoded = ImageIoDecoder.decode(&path, 100).expect("decodes");
-        let size = (
-            CGImage::width(Some(&decoded)),
-            CGImage::height(Some(&decoded)),
-        );
-        assert_eq!(size, (2, 4));
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(bitmap::size(&decoded), (2, 4));
     }
 }

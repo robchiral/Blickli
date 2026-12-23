@@ -275,6 +275,7 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
@@ -306,16 +307,9 @@ mod tests {
         seen
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("blickli-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
     #[test]
     fn the_listing_matches_read_dir_and_stat() {
-        let root = scratch("listing");
+        let root = TempDir::new("listing");
         std::fs::create_dir(root.join("sub folder")).unwrap();
         std::fs::write(root.join("a.jpg"), b"12345").unwrap();
         std::fs::write(root.join("Ünïcødé ✓.heic"), vec![0; 70_000]).unwrap();
@@ -340,13 +334,12 @@ mod tests {
                 assert_eq!(listed(dir), expected(dir), "{}", dir.display());
             }
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_big_folder_takes_several_calls_and_can_stop_early() {
         // 4000 entries of about 80 bytes need three 128 KB buffers.
-        let root = scratch("listing-big");
+        let root = TempDir::new("listing-big");
         for n in 0..4000 {
             std::fs::write(root.join(format!("IMG_{n:05}.jpg")), n.to_string()).unwrap();
         }
@@ -362,6 +355,5 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 3);
         assert!(list_dir(&root.join("missing"), |_| true).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

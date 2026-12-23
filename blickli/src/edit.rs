@@ -15,9 +15,7 @@ use objc2_core_foundation::{
     CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize, CFURL,
 };
 use objc2_core_graphics::{
-    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage,
-    CGBitmapContextGetBytesPerRow, CGColorSpace, CGColorSpaceModel, CGContext, CGImage,
-    CGImageAlphaInfo, CGInterpolationQuality,
+    CGBitmapContextCreateImage, CGContext, CGImage, CGInterpolationQuality,
 };
 use objc2_foundation::{
     NSFileManager, NSFileManagerItemReplacementOptions, NSSearchPathDirectory,
@@ -31,6 +29,8 @@ use objc2_image_io::{
     kCGImagePropertyOrientation, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation,
     CGImageDestination, CGImageSource,
 };
+
+use crate::bitmap::{self, bitmap_format, draw_filling, make_bitmap_context};
 
 /// Normalized crop rectangle (top-left origin) in displayed coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -375,148 +375,6 @@ fn render(
     draw_oriented(&image, source.orientation.then(view), crop)
 }
 
-pub(crate) fn has_alpha_channel(image: &CGImage) -> bool {
-    !matches!(
-        CGImage::alpha_info(Some(image)),
-        CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast
-    )
-}
-
-/// Pick a non-extended 8-bit output-capable RGB `CGColorSpace` for `image`.
-/// Extended-range HDR spaces (`ExtendedSRGB`, `ExtendedDisplayP3`, etc.) report
-/// `supports_output == true` yet fail 8-bit `CGBitmapContextCreate`, so map them
-/// to Display P3 (when wide-gamut) or sRGB.
-pub(crate) fn output_rgb_space(image: &CGImage) -> Option<CFRetained<CGColorSpace>> {
-    if let Some(space) = CGImage::color_space(Some(image)) {
-        if CGColorSpace::model(Some(&space)) == CGColorSpaceModel::RGB {
-            if space.supports_output() && !space.uses_extended_range() {
-                return Some(space);
-            }
-            if space.is_wide_gamut_rgb() {
-                if let Some(p3) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 })) {
-                    return Some(p3);
-                }
-            }
-        }
-    }
-    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-}
-
-pub(crate) fn bitmap_format(
-    image: &CGImage,
-) -> (Option<CFRetained<CGColorSpace>>, CGImageAlphaInfo) {
-    let alpha = has_alpha_channel(image);
-    // Preserve a standard grayscale space when supported by 8-bit CGBitmapContext.
-    if !alpha {
-        if let Some(space) = CGImage::color_space(Some(image)) {
-            if CGColorSpace::model(Some(&space)) == CGColorSpaceModel::Monochrome
-                && space.supports_output()
-                && !space.uses_extended_range()
-            {
-                return (Some(space), CGImageAlphaInfo::None);
-            }
-        }
-    }
-    let info = if alpha {
-        CGImageAlphaInfo::PremultipliedLast
-    } else {
-        CGImageAlphaInfo::NoneSkipLast
-    };
-    (output_rgb_space(image), info)
-}
-
-/// Create an 8-bit `CGBitmapContext`, retrying in sRGB if CoreGraphics rejects `space`.
-/// Returns both the context and the actual `CGColorSpace` backing it.
-pub(crate) fn make_bitmap_context(
-    width: usize,
-    height: usize,
-    bytes_per_row: usize,
-    space: Option<CFRetained<CGColorSpace>>,
-    info: CGImageAlphaInfo,
-) -> Option<(CFRetained<CGContext>, Option<CFRetained<CGColorSpace>>)> {
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            bytes_per_row,
-            space.as_deref(),
-            info.0,
-        )
-    };
-    if let Some(ctx) = ctx {
-        return Some((ctx, space));
-    }
-    let fallback_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-    let fallback_info = if info == CGImageAlphaInfo::None {
-        CGImageAlphaInfo::NoneSkipLast
-    } else {
-        info
-    };
-    let fallback_bpr = if bytes_per_row == 0 {
-        0
-    } else {
-        width.checked_mul(4)?
-    };
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            fallback_bpr,
-            fallback_space.as_deref(),
-            fallback_info.0,
-        )
-    }?;
-    Some((ctx, fallback_space))
-}
-
-/// Render `image` into an 8-bit RGB/RGBA `CGBitmapContext`, returning the context,
-/// actual color space, dimensions, row stride in bytes, and whether the source has alpha.
-#[allow(clippy::type_complexity)]
-pub(crate) fn render_rgb_bitmap(
-    image: &CGImage,
-) -> Result<(CFRetained<CGContext>, Option<CFRetained<CGColorSpace>>, usize, usize, usize, bool), String> {
-    let width = CGImage::width(Some(image));
-    let height = CGImage::height(Some(image));
-    if width == 0 || height == 0 {
-        return Err("Empty image".to_owned());
-    }
-    let has_alpha = has_alpha_channel(image);
-    let space = output_rgb_space(image);
-    let info = if has_alpha {
-        CGImageAlphaInfo::PremultipliedLast
-    } else {
-        CGImageAlphaInfo::NoneSkipLast
-    };
-    let req_bpr = width.checked_mul(4).ok_or("Image too large")?;
-    let (context, actual_space) =
-        make_bitmap_context(width, height, req_bpr, space, info).ok_or("Not enough memory")?;
-    let stride = CGBitmapContextGetBytesPerRow(Some(&context));
-    if stride < req_bpr {
-        return Err("Cannot access pixels".to_owned());
-    }
-    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::None);
-    CGContext::draw_image(
-        Some(&context),
-        CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width as f64, height as f64),
-        ),
-        Some(image),
-    );
-    Ok((context, actual_space, width, height, stride, has_alpha))
-}
-
-/// Recover a straight 8-bit color channel from premultiplied `v` with non-zero alpha `a`.
-#[inline]
-pub(crate) fn unpremultiply_channel(v: u8, a: u8) -> u8 {
-    let a = u32::from(a);
-    ((u32::from(v) * 255 + a / 2) / a).min(255) as u8
-}
-
 /// Draw `image` with `orientation` and optional `crop` baked into pixel coordinates.
 pub(crate) fn draw_oriented(
     image: &CGImage,
@@ -534,7 +392,7 @@ pub(crate) fn draw_oriented_scaled(
     target_size: Option<(usize, usize)>,
     crop: Option<CropRect>,
 ) -> Result<CFRetained<CGImage>, String> {
-    let (stored_w, stored_h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let (stored_w, stored_h) = bitmap::size(image);
     if stored_w == 0 || stored_h == 0 {
         return Err("Empty image".to_owned());
     }
@@ -610,17 +468,8 @@ pub(crate) fn resize_cg(
     let (space, info) = bitmap_format(image);
     let (context, _) = make_bitmap_context(width, height, 0, space, info)
         .ok_or("Not enough memory to resize image")?;
-    let ctx = Some(&*context);
-    CGContext::set_interpolation_quality(ctx, CGInterpolationQuality::High);
-    CGContext::draw_image(
-        ctx,
-        CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width as f64, height as f64),
-        ),
-        Some(image),
-    );
-    CGBitmapContextCreateImage(ctx).ok_or_else(|| "Cannot resize image".to_owned())
+    draw_filling(&context, image, (width, height), CGInterpolationQuality::High);
+    CGBitmapContextCreateImage(Some(&context)).ok_or_else(|| "Cannot resize image".to_owned())
 }
 
 /// Convert normalized `crop` to integer pixel bounds clamped to `[1..=width, 1..=height]`.
@@ -668,7 +517,7 @@ pub(crate) fn cleaned_encode_properties(
     embed_thumbnail: bool,
     progressive_jpeg: bool,
 ) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
-    let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let (width, height) = bitmap::size(image);
     let up = CFNumber::new_i32(1);
     let properties = CFMutableDictionary::<CFString, CFType>::with_capacity(0);
     let (keys, values) = source.to_vecs();
@@ -852,8 +701,11 @@ impl Drop for Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decoder::ImageIoDecoder;
+    use crate::bitmap::Bitmap;
+    use crate::decoder::{image_dimensions, ImageIoDecoder};
+    use crate::testing::{self, opaque_image, write_image, TempDir};
     use blickli_core::ImageDecoder;
+    use objc2_core_graphics::CGImageAlphaInfo;
 
     /// Distinct test colors on a 3×2 grid, row-major from top-left.
     const COLOURS: [[u8; 3]; 6] = [
@@ -865,64 +717,26 @@ mod tests {
         [255, 0, 255],
     ];
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blickli-edit-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// The test picture as a lossless file.
+    fn write_picture(path: &Path) {
+        let picture = testing::pixels(3, 2, |x, y| {
+            let [r, g, b] = COLOURS[y * 3 + x];
+            [r, g, b, 255]
+        });
+        write_image(&opaque_image(&picture), path, 1.0);
     }
 
-    fn rgba_context(width: usize, height: usize) -> CFRetained<CGContext> {
-        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-        unsafe {
-            CGBitmapContextCreate(
-                std::ptr::null_mut(),
-                width,
-                height,
-                8,
-                width * 4,
-                space.as_deref(),
-                CGImageAlphaInfo::NoneSkipLast.0,
-            )
-        }
-        .unwrap()
-    }
-
-    /// The test picture as a lossless file of type `uti`.
-    fn write_picture(path: &Path, uti: &str) {
-        let context = rgba_context(3, 2);
-        let bytes = objc2_core_graphics::CGBitmapContextGetData(Some(&context)) as *mut u8;
-        for (index, colour) in COLOURS.iter().enumerate() {
-            // Bitmap rows run top to bottom in memory.
-            let pixel = unsafe { std::slice::from_raw_parts_mut(bytes.add(index * 4), 4) };
-            pixel[..3].copy_from_slice(colour);
-            pixel[3] = 255;
-        }
-        let image = CGBitmapContextCreateImage(Some(&context)).unwrap();
-        let url = CFURL::from_file_path(path).unwrap();
-        unsafe {
-            let destination =
-                CGImageDestination::with_url(&url, &CFString::from_str(uti), 1, None).unwrap();
-            destination.add_image(&image, None);
-            assert!(destination.finalize());
-        }
-    }
-
-    /// Pixels row by row from the top left.
+    /// Size, and colors row by row from the top left.
     fn pixels(image: &CGImage) -> (usize, usize, Vec<[u8; 3]>) {
-        let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-        let context = rgba_context(width, height);
-        CGContext::draw_image(
-            Some(&context),
-            CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(width as f64, height as f64),
-            ),
-            Some(image),
-        );
-        let bytes = objc2_core_graphics::CGBitmapContextGetData(Some(&context)) as *const u8;
-        let bytes = unsafe { std::slice::from_raw_parts(bytes, width * height * 4) };
-        let colours = bytes.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
+        let (width, height) = bitmap::size(image);
+        let layout = CGImageAlphaInfo::NoneSkipLast;
+        let mut bitmap = Bitmap::new(width, height, bitmap::srgb(), layout).unwrap();
+        bitmap.draw(image, CGInterpolationQuality::Default);
+        let colours = bitmap
+            .rows()
+            .flat_map(|row| row.chunks_exact(4))
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
         (width, height, colours)
     }
 
@@ -951,21 +765,19 @@ mod tests {
         // R G B      Y R
         // Y C M  ->  C G
         //            M B
-        let image = {
-            let dir = scratch("turn-src");
-            let path = dir.join("a.png");
-            write_picture(&path, "public.png");
-            render(&open(&path).unwrap(), Orientation::from_view(90, false), None).unwrap()
-        };
+        let dir = TempDir::new("turn");
+        let path = dir.join("a.png");
+        write_picture(&path);
+        let image = render(&open(&path).unwrap(), Orientation::from_view(90, false), None).unwrap();
         assert_eq!(pixels(&image), (2, 3, vec![Y, R, C, G, M, B]));
     }
 
     #[test]
     fn a_flip_then_a_crop_takes_the_right_corner() {
         // Flipped: B G R / M C Y. The right two columns of the top row.
-        let dir = scratch("crop-src");
+        let dir = TempDir::new("crop-src");
         let path = dir.join("a.png");
-        write_picture(&path, "public.png");
+        write_picture(&path);
         let crop = CropRect {
             x: 1.0 / 3.0,
             y: 0.0,
@@ -978,9 +790,9 @@ mod tests {
 
     #[test]
     fn a_png_rotation_only_rewrites_the_tag() {
-        let dir = scratch("png-rotate");
+        let dir = TempDir::new("png-rotate");
         let path = dir.join("a.png");
-        write_picture(&path, "public.png");
+        write_picture(&path);
         let edit = rotate_file_with(&path, Orientation::from_view(90, false), &|_| {
             panic!("a lossless rotation never trashes the original")
         })
@@ -1003,10 +815,10 @@ mod tests {
 
     #[test]
     fn a_bmp_rotation_redraws_and_keeps_the_original() {
-        let dir = scratch("bmp-rotate");
-        let trash = scratch("bmp-trash");
+        let dir = TempDir::new("bmp-rotate");
+        let trash = TempDir::new("bmp-trash");
         let path = dir.join("a.bmp");
-        write_picture(&path, "com.microsoft.bmp");
+        write_picture(&path);
         let edit = rotate_file_with(&path, Orientation::from_view(180, false), &fake_trash(&trash))
             .unwrap();
         let Edit::Replaced { current, stashed, home } = edit else {
@@ -1019,10 +831,10 @@ mod tests {
 
     #[test]
     fn a_crop_saves_a_copy_or_takes_the_originals_place() {
-        let dir = scratch("crop-file");
-        let trash = scratch("crop-trash");
+        let dir = TempDir::new("crop-file");
+        let trash = TempDir::new("crop-trash");
         let path = dir.join("a.png");
-        write_picture(&path, "public.png");
+        write_picture(&path);
         let bottom_row = CropRect {
             x: 0.0,
             y: 0.5,
@@ -1051,8 +863,8 @@ mod tests {
     #[test]
     fn a_camera_jpeg_on_its_side_keeps_its_metadata_and_comes_out_upright() {
         // Stored 4×2 with orientation 6, so shown 2×4.
-        let dir = scratch("jpeg-6");
-        let trash = scratch("jpeg-6-trash");
+        let dir = TempDir::new("jpeg-6");
+        let trash = TempDir::new("jpeg-6-trash");
         let path = dir.join("camera.jpg");
         std::fs::write(&path, include_bytes!("../testdata/rotated-6.jpg")).unwrap();
 
@@ -1067,7 +879,7 @@ mod tests {
                 after: 3
             }
         );
-        assert_eq!(crate::decoder::image_dimensions(&path), Some((4, 2)));
+        assert_eq!(image_dimensions(&path), Some((4, 2)));
         assert!(std::fs::read(&path).unwrap().len().abs_diff(before) < 256);
         write_orientation(&path, 6).unwrap();
 
@@ -1083,7 +895,7 @@ mod tests {
         else {
             panic!("asked for a copy");
         };
-        assert_eq!(crate::decoder::image_dimensions(&copy), Some((2, 4)));
+        assert_eq!(image_dimensions(&copy), Some((2, 4)));
         assert_eq!(open(&copy).unwrap().orientation, Orientation::UP);
     }
 
@@ -1099,10 +911,10 @@ mod tests {
 
     #[test]
     fn upscale_saves_a_copy_or_replaces_with_trash_backup() {
-        let dir = scratch("upscale-file");
-        let trash = scratch("upscale-trash");
+        let dir = TempDir::new("upscale-file");
+        let trash = TempDir::new("upscale-trash");
         let path = dir.join("a.png");
-        write_picture(&path, "public.png");
+        write_picture(&path);
         let big = resize_cg(&decode_oriented(&path, Orientation::UP).unwrap(), 12, 8).unwrap();
 
         let Cropped::Copy(copy) =
@@ -1111,7 +923,7 @@ mod tests {
             panic!("expected a copy");
         };
         assert_eq!(copy, dir.join("a upscaled.png"));
-        assert_eq!(crate::decoder::image_dimensions(&copy), Some((12, 8)));
+        assert_eq!(image_dimensions(&copy), Some((12, 8)));
 
         let Cropped::Replaced(Edit::Replaced { current, stashed, .. }) =
             save_upscaled_with(&path, &big, true, &fake_trash(&trash)).unwrap()
@@ -1119,7 +931,7 @@ mod tests {
             panic!("expected replacement");
         };
         assert_eq!(current, path);
-        assert_eq!(crate::decoder::image_dimensions(&path), Some((12, 8)));
-        assert_eq!(crate::decoder::image_dimensions(&stashed), Some((3, 2)));
+        assert_eq!(image_dimensions(&path), Some((12, 8)));
+        assert_eq!(image_dimensions(&stashed), Some((3, 2)));
     }
 }

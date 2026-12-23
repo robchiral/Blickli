@@ -1,5 +1,6 @@
 //! macOS application entry point, `AppDelegate`, and main-thread event pump.
 
+mod bitmap;
 mod browse;
 mod compare;
 mod compress;
@@ -24,6 +25,7 @@ mod grants;
 mod grid;
 mod info;
 mod menu;
+mod options_dialog;
 mod prefs;
 mod shortcuts;
 mod show;
@@ -37,6 +39,8 @@ mod snapshot {
         false
     }
 }
+#[cfg(test)]
+mod testing;
 mod toolbar;
 mod trash;
 mod upscale;
@@ -461,6 +465,7 @@ define_class!(
             if let Some(show) = self.ivars().show.borrow_mut().as_mut() {
                 show.playlist.looping = enabled;
             }
+            self.prefetch_neighbors();
             self.update_overlay();
             self.save_prefs();
             self.sync_prefs_controls();
@@ -476,6 +481,7 @@ define_class!(
             if let Some(show) = self.ivars().show.borrow_mut().as_mut() {
                 show.playlist.set_shuffled(enabled);
             }
+            self.prefetch_neighbors();
             self.update_overlay();
             self.save_prefs();
             self.sync_prefs_controls();

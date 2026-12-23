@@ -300,15 +300,8 @@ fn rename_exclusive(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
     use std::os::unix::fs::PermissionsExt;
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("blickli-transfer-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn write(path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
@@ -316,8 +309,8 @@ mod tests {
 
     #[test]
     fn move_takes_the_file_across() {
-        let from = scratch("move-from");
-        let to = scratch("move-to");
+        let from = TempDir::new("move-from");
+        let to = TempDir::new("move-to");
         let source = from.join("a.heic");
         write(&source, "one");
 
@@ -331,8 +324,8 @@ mod tests {
 
     #[test]
     fn copy_leaves_the_original() {
-        let from = scratch("copy-from");
-        let to = scratch("copy-to");
+        let from = TempDir::new("copy-from");
+        let to = TempDir::new("copy-to");
         let source = from.join("a.heic");
         write(&source, "one");
 
@@ -345,8 +338,8 @@ mod tests {
 
     #[test]
     fn copying_uses_a_new_name_when_the_destination_is_a_symlink() {
-        let from = scratch("copy-link-from");
-        let to = scratch("copy-link-to");
+        let from = TempDir::new("copy-link-from");
+        let to = TempDir::new("copy-link-to");
         let source = from.join("a.heic");
         let other = from.join("other.heic");
         let link = to.join("a.heic");
@@ -364,8 +357,8 @@ mod tests {
 
     #[test]
     fn a_taken_name_gets_the_next_number() {
-        let from = scratch("clash-from");
-        let to = scratch("clash-to");
+        let from = TempDir::new("clash-from");
+        let to = TempDir::new("clash-to");
         write(&to.join("a.heic"), "theirs");
         let source = from.join("a.heic");
         write(&source, "mine");
@@ -388,8 +381,8 @@ mod tests {
 
     #[test]
     fn an_edit_lands_under_a_free_name() {
-        let work = scratch("place-work");
-        let to = scratch("place-to");
+        let work = TempDir::new("place-work");
+        let to = TempDir::new("place-to");
         write(&to.join("a cropped.jpg"), "theirs");
         let ready = work.join("edit.tmp");
         write(&ready, "mine");
@@ -404,7 +397,7 @@ mod tests {
 
     #[test]
     fn moving_a_file_into_its_own_folder_changes_nothing() {
-        let here = scratch("same-folder");
+        let here = TempDir::new("same-folder");
         let source = here.join("a.heic");
         write(&source, "one");
 
@@ -418,8 +411,8 @@ mod tests {
 
     #[test]
     fn a_failed_transfer_leaves_nothing_behind() {
-        let from = scratch("fail-from");
-        let to = scratch("fail-to");
+        let from = TempDir::new("fail-from");
+        let to = TempDir::new("fail-to");
         let missing = from.join("gone.heic");
         assert!(Transfer::Copy.apply(&missing, &to).is_err());
         assert!(move_exact(&missing, &to.join("gone.heic")).is_err());
@@ -428,8 +421,8 @@ mod tests {
 
     #[test]
     fn an_exact_move_lands_on_the_name_it_was_given() {
-        let from = scratch("exact-from");
-        let to = scratch("exact-to");
+        let from = TempDir::new("exact-from");
+        let to = TempDir::new("exact-to");
         let source = from.join("a.heic");
         write(&source, "one");
 
@@ -441,8 +434,8 @@ mod tests {
 
     #[test]
     fn an_exact_move_never_replaces_a_file() {
-        let from = scratch("exact-clash-from");
-        let to = scratch("exact-clash-to");
+        let from = TempDir::new("exact-clash-from");
+        let to = TempDir::new("exact-clash-to");
         write(&to.join("a.heic"), "theirs");
         let source = from.join("a.heic");
         write(&source, "mine");
@@ -459,8 +452,8 @@ mod tests {
 
     #[test]
     fn a_move_across_disks_keeps_the_copy_when_the_original_stays() {
-        let from = scratch("across-from");
-        let to = scratch("across-to");
+        let from = TempDir::new("across-from");
+        let to = TempDir::new("across-to");
         let source = from.join("a.heic");
         write(&source, "one");
         let target = to.join("a.heic");
@@ -478,8 +471,8 @@ mod tests {
 
     #[test]
     fn same_folder_symlink_alias_is_noop_and_copy_preserves_mtime() {
-        let here = scratch("alias-mtime");
-        let alias_parent = scratch("alias-link");
+        let here = TempDir::new("alias-mtime");
+        let alias_parent = TempDir::new("alias-link");
         let alias = alias_parent.join("link");
         std::os::unix::fs::symlink(&here, &alias).unwrap();
 
@@ -497,7 +490,7 @@ mod tests {
         assert_eq!(noop.target, source);
         assert!(!noop.renamed);
 
-        let dest = scratch("alias-dest");
+        let dest = TempDir::new("alias-dest");
         let copied = Transfer::Copy.apply(&source, &dest).unwrap();
         assert_eq!(
             fs::metadata(&copied.target).unwrap().modified().unwrap(),

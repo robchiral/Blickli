@@ -354,27 +354,37 @@ mod tests {
         PathBuf::from(format!("/f/{i}.jpg"))
     }
 
-    fn name(p: Option<&PathBuf>) -> String {
-        p.unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+    /// Every file in play order, from the first position to the last.
+    fn walk(pl: &mut Playlist) -> Vec<PathBuf> {
+        pl.jump_first();
+        let mut seen = vec![pl.current().unwrap().clone()];
+        while pl.step(1) {
+            seen.push(pl.current().unwrap().clone());
+        }
+        seen
+    }
+
+    /// Checks that one pass plays each of the files numbered in `files` once.
+    #[track_caller]
+    fn assert_plays_once(pl: &mut Playlist, files: impl IntoIterator<Item = usize>) {
+        let mut seen = walk(pl);
+        seen.sort();
+        assert_eq!(seen, files.into_iter().map(path).collect::<Vec<_>>());
     }
 
     #[test]
     fn steps_stop_at_the_edges_unless_looping() {
         let mut pl = playlist(3);
         assert!(pl.step(1) && pl.step(1));
-        assert_eq!(name(pl.current()), "2.jpg");
+        assert_eq!(pl.current(), Some(&path(2)));
         assert!(!pl.step(1));
         assert!(pl.peek(1).is_none());
         pl.looping = true;
-        assert_eq!(name(pl.peek(1)), "0.jpg");
+        assert_eq!(pl.peek(1), Some(&path(0)));
         assert!(pl.step(1));
-        assert_eq!(name(pl.current()), "0.jpg");
+        assert_eq!(pl.current(), Some(&path(0)));
         assert!(pl.step(-1));
-        assert_eq!(name(pl.current()), "2.jpg");
+        assert_eq!(pl.current(), Some(&path(2)));
     }
 
     #[test]
@@ -395,36 +405,27 @@ mod tests {
         let mut pl = playlist(10);
         pl.step(2);
         pl.set_shuffled(true);
-        assert_eq!(name(pl.current()), "2.jpg", "the current file plays first");
-        let mut seen = vec![pl.current_index()];
-        while pl.step(1) {
-            seen.push(pl.current_index());
-        }
-        seen.sort_unstable();
-        assert_eq!(seen, (0..10).collect::<Vec<_>>());
-        let current = name(pl.current());
+        assert_eq!(pl.play_position(), 0);
+        assert_eq!(pl.current(), Some(&path(2)), "the current file plays first");
+        assert_plays_once(&mut pl, 0..10);
+        let last = pl.current().cloned();
         pl.set_shuffled(false);
-        assert_eq!(name(pl.current()), current);
+        assert_eq!(pl.current(), last.as_ref());
     }
 
     #[test]
     fn reshuffle_starts_a_full_pass_on_a_different_file() {
         let mut pl = playlist(10);
-        assert!(!pl.reshuffle());
+        assert!(!pl.reshuffle(), "nothing to reshuffle in sorted order");
         pl.set_shuffled(true);
         for position in 0..10 {
             pl.jump_first();
             assert!(pl.step(position));
             let current = pl.current_index();
             assert!(pl.reshuffle());
+            assert_eq!(pl.play_position(), 0);
             assert_ne!(pl.current_index(), current);
-            assert!(pl.peek(-1).is_none());
-            let mut seen = vec![pl.current_index()];
-            while pl.step(1) {
-                seen.push(pl.current_index());
-            }
-            seen.sort_unstable();
-            assert_eq!(seen, (0..10).collect::<Vec<_>>());
+            assert_plays_once(&mut pl, 0..10);
         }
     }
 
@@ -437,15 +438,44 @@ mod tests {
         assert_eq!(pl.current(), Some(&path(0)));
     }
 
+    /// Shuffles four files over and over, and checks that `possible` orders
+    /// come up and that each is as likely as the others.
+    #[track_caller]
+    fn assert_uniform(possible: usize, shuffle: impl Fn(&mut Playlist)) {
+        let mut counts: HashMap<Vec<PathBuf>, usize> = HashMap::new();
+        for _ in 0..possible * 1000 {
+            let mut pl = playlist(4);
+            pl.step(2);
+            shuffle(&mut pl);
+            *counts.entry(walk(&mut pl)).or_default() += 1;
+        }
+        assert_eq!(counts.len(), possible);
+        // 250 is about eight standard deviations: chance alone never gets there.
+        for (order, count) in counts {
+            assert!(count.abs_diff(1000) < 250, "{order:?} came up {count} times");
+        }
+    }
+
+    #[test]
+    fn every_shuffled_order_is_equally_likely() {
+        assert_uniform(24, Playlist::shuffle_from_start);
+        // File 2 is on screen: it plays first, or after a reshuffle anywhere but first.
+        assert_uniform(6, |pl| pl.set_shuffled(true));
+        assert_uniform(18, |pl| {
+            pl.set_shuffled(true);
+            pl.reshuffle();
+        });
+    }
+
     #[test]
     fn step_original_follows_sorted_order_while_shuffled() {
         let mut pl = playlist(5);
         pl.step(1);
         pl.set_shuffled(true);
         assert!(pl.step_original(1));
-        assert_eq!(name(pl.current()), "2.jpg");
+        assert_eq!(pl.current(), Some(&path(2)));
         assert!(pl.step_original(-2));
-        assert_eq!(name(pl.current()), "0.jpg");
+        assert_eq!(pl.current(), Some(&path(0)));
         assert!(!pl.step_original(-1));
     }
 
@@ -454,13 +484,13 @@ mod tests {
         let mut pl = playlist(8);
         pl.step(3);
         pl.remove_all(&[path(0), path(3), path(4)]);
-        assert_eq!(name(pl.current()), "5.jpg");
+        assert_eq!(pl.current(), Some(&path(5)));
         pl.remove_all(&[path(7)]);
-        assert_eq!(name(pl.current()), "5.jpg");
+        assert_eq!(pl.current(), Some(&path(5)));
         assert_eq!(pl.len(), 4);
         pl.jump_last();
         pl.remove_all(&[path(6)]);
-        assert_eq!(name(pl.current()), "5.jpg", "past the end steps back");
+        assert_eq!(pl.current(), Some(&path(5)), "past the end steps back");
         pl.remove_all(&[path(1), path(2), path(5)]);
         assert!(pl.is_empty() && pl.current().is_none());
     }
@@ -470,164 +500,102 @@ mod tests {
         let mut pl = playlist(8);
         pl.set_shuffled(true);
         pl.step(3);
-        let current = name(pl.current());
-        let next = name(pl.peek(1));
-        let gone: Vec<PathBuf> = (0..8)
-            .map(path)
-            .filter(|p| name(Some(p)) != current && name(Some(p)) != next)
-            .take(3)
+        let current = pl.current().unwrap().clone();
+        let next = pl.peek(1).unwrap().clone();
+        let others: Vec<usize> = (0..8)
+            .filter(|&i| path(i) != current && path(i) != next)
             .collect();
+        let gone: Vec<PathBuf> = others[..3].iter().map(|&i| path(i)).collect();
         pl.remove_all(&gone);
-        assert_eq!(name(pl.current()), current);
-        pl.remove_all(&[PathBuf::from(format!("/f/{current}"))]);
-        assert_eq!(name(pl.current()), next);
-        pl.jump_first();
-        let mut seen = vec![name(pl.current())];
-        while pl.step(1) {
-            seen.push(name(pl.current()));
-        }
-        assert_eq!(seen.len(), 4);
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen.len(), 4);
+        assert_eq!(pl.current(), Some(&current));
+        pl.remove_all(&[current]);
+        assert_eq!(pl.current(), Some(&next));
+
+        let mut left = others[3..].to_vec();
+        left.push((0..8).find(|&i| path(i) == next).unwrap());
+        left.sort_unstable();
+        assert_plays_once(&mut pl, left);
     }
 
     #[test]
     fn a_renamed_file_keeps_its_place() {
-        let files: Vec<PathBuf> = ["a.webp", "b.webp", "c.webp"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        let mut playlist = Playlist::new(files, 1);
-        playlist.rename(Path::new("b.webp"), Path::new("b.png"));
-        assert_eq!(playlist.current(), Some(&PathBuf::from("b.png")));
-        assert_eq!(playlist.len(), 3);
+        let mut pl = playlist(3);
+        pl.step(1);
+        pl.rename(&path(1), Path::new("/f/1.png"));
+        assert_eq!(pl.current(), Some(&PathBuf::from("/f/1.png")));
+        assert_eq!(pl.len(), 3);
     }
 
     #[test]
     fn restoring_removed_slides_puts_them_back_in_order() {
+        let sorted: Vec<PathBuf> = (0..5).map(path).collect();
         let mut pl = playlist(5);
         pl.step(1);
-        assert_eq!(name(pl.current()), "1.jpg");
 
-        let removed_1 = pl.remove_all(&[path(1)]);
-        assert_eq!(name(pl.current()), "2.jpg");
-        let removed_2 = pl.remove_all(&[path(2)]);
-        assert_eq!(name(pl.current()), "3.jpg");
+        let first = pl.remove_all(&[path(1)]);
+        assert_eq!(pl.current(), Some(&path(2)));
+        let second = pl.remove_all(&[path(2)]);
+        assert_eq!(pl.current(), Some(&path(3)));
 
-        // LIFO undo restores each file to its original index and focuses it.
-        assert!(pl.restore_all(removed_2, true));
-        assert_eq!(name(pl.current()), "2.jpg");
+        // Undone last to first, each file returns to its index and is shown.
+        assert!(pl.restore_all(second, true));
+        assert_eq!(pl.current(), Some(&path(2)));
         assert_eq!(pl.current_index(), 1);
-        assert!(pl.restore_all(removed_1, true));
-        assert_eq!(name(pl.current()), "1.jpg");
+        assert!(pl.restore_all(first.clone(), true));
+        assert_eq!(pl.current(), Some(&path(1)));
         assert_eq!(pl.current_index(), 1);
-        assert_eq!(pl.len(), 5);
-        for i in 0..5 {
-            pl.jump_first();
-            if i > 0 {
-                assert!(pl.step(i as i64));
-            }
-            assert_eq!(pl.current(), Some(&path(i)));
-        }
+        assert_eq!(walk(&mut pl), sorted);
 
-        // Duplicate restores are ignored.
-        assert!(!pl.restore_all(
-            vec![(
-                path(1),
-                RemovedSlide {
-                    file_index: 1,
-                    play_position: 1,
-                    was_shuffled: false,
-                }
-            )],
-            true
-        ));
+        assert!(!pl.restore_all(first, true), "already back");
 
-        // Batch remove and restore preserves sorted order.
         let batch = pl.remove_all(&[path(1), path(3)]);
         assert_eq!(pl.len(), 3);
         assert!(pl.restore_all(batch, true));
-        assert_eq!(pl.len(), 5);
-        assert_eq!(name(pl.current()), "1.jpg");
-        for i in 0..5 {
-            pl.jump_first();
-            if i > 0 {
-                assert!(pl.step(i as i64));
-            }
-            assert_eq!(pl.current(), Some(&path(i)));
-        }
+        assert_eq!(pl.current(), Some(&path(1)));
+        assert_eq!(walk(&mut pl), sorted);
     }
 
     #[test]
-    fn restoring_while_shuffled_preserves_permutation_and_position() {
+    fn restoring_while_shuffled_brings_back_the_play_order() {
         let mut pl = playlist(6);
         pl.set_shuffled(true);
-        let original_walk: Vec<PathBuf> = {
-            pl.jump_first();
-            let mut v = vec![pl.current().unwrap().clone()];
-            while pl.step(1) {
-                v.push(pl.current().unwrap().clone());
-            }
-            v
-        };
+        let original = walk(&mut pl);
 
-        // Remove the second and third items in play order, then undo in LIFO order.
+        // The second and third slides go, then come back last to first.
         pl.jump_first();
         assert!(pl.step(1));
-        let first_removed_path = pl.current().unwrap().clone();
-        let removed_a = pl.remove_all(std::slice::from_ref(&first_removed_path));
-        let second_removed_path = pl.current().unwrap().clone();
-        let removed_b = pl.remove_all(std::slice::from_ref(&second_removed_path));
+        let first = pl.remove_all(&original[1..2]);
+        let second = pl.remove_all(&original[2..3]);
+        assert_eq!(pl.current(), Some(&original[3]));
+        assert!(pl.restore_all(second, true));
+        assert_eq!(pl.current(), Some(&original[2]));
+        assert!(pl.restore_all(first, true));
+        assert_eq!(pl.current(), Some(&original[1]));
+        assert_eq!(walk(&mut pl), original);
 
-        assert!(pl.restore_all(removed_b, true));
-        assert_eq!(pl.current(), Some(&second_removed_path));
-        assert!(pl.restore_all(removed_a, true));
-        assert_eq!(pl.current(), Some(&first_removed_path));
-
-        let restored_walk: Vec<PathBuf> = {
-            pl.jump_first();
-            let mut v = vec![pl.current().unwrap().clone()];
-            while pl.step(1) {
-                v.push(pl.current().unwrap().clone());
-            }
-            v
-        };
-        assert_eq!(restored_walk, original_walk);
-
-        // Batch removal while shuffled restores the exact play sequence.
-        let batch = pl.remove_all(&[original_walk[1].clone(), original_walk[4].clone()]);
+        let batch = pl.remove_all(&[original[1].clone(), original[4].clone()]);
         assert_eq!(pl.len(), 4);
         assert!(pl.restore_all(batch, true));
-        let batch_walk: Vec<PathBuf> = {
-            pl.jump_first();
-            let mut v = vec![pl.current().unwrap().clone()];
-            while pl.step(1) {
-                v.push(pl.current().unwrap().clone());
-            }
-            v
-        };
-        assert_eq!(batch_walk, original_walk);
+        assert_eq!(walk(&mut pl), original);
+    }
 
-        // Removing while shuffled, toggling shuffle off, then restoring puts it in sorted order.
-        let dropped = pl.remove_all(&[path(2)]);
+    #[test]
+    fn restoring_after_shuffle_was_toggled_keeps_every_file() {
+        // Removed while shuffled, restored in sorted order.
+        let mut pl = playlist(6);
+        pl.set_shuffled(true);
+        let removed = pl.remove_all(&[path(2)]);
         pl.set_shuffled(false);
-        assert!(pl.restore_all(dropped, true));
+        assert!(pl.restore_all(removed, true));
         assert_eq!(pl.current(), Some(&path(2)));
         assert_eq!(pl.current_index(), 2);
         assert_eq!(pl.len(), 6);
 
-        // Removing while unshuffled, toggling shuffle on, then restoring keeps a full permutation.
-        let dropped = pl.remove_all(&[path(4)]);
+        // Removed in sorted order, restored while shuffled.
+        let removed = pl.remove_all(&[path(4)]);
         pl.set_shuffled(true);
-        assert!(pl.restore_all(dropped, true));
+        assert!(pl.restore_all(removed, true));
         assert_eq!(pl.current(), Some(&path(4)));
-        pl.jump_first();
-        let mut seen = vec![pl.current_index()];
-        while pl.step(1) {
-            seen.push(pl.current_index());
-        }
-        seen.sort_unstable();
-        assert_eq!(seen, (0..6).collect::<Vec<_>>());
+        assert_plays_once(&mut pl, 0..6);
     }
 }
